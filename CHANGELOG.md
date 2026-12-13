@@ -6,6 +6,13 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ---
 
+## [1.11.2] - 2026-12-13
+
+### Corrigido
+- Build do APK no GitHub Actions: passo de setup do Android SDK falhava; agora usa o SDK/NDK pré-instalado do runner como alternativa.
+
+---
+
 ## [1.11.1] - 2026-12-13
 
 ### Corrigido
