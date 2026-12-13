@@ -6,6 +6,39 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ---
 
+## [1.12.0] - 2026-12-13
+
+### Corrigido
+- **Tela cheia no Android (correção definitiva)**: ao tocar em tela cheia, o vídeo agora **gira automaticamente para paisagem** e **esconde a barra de status, a barra de navegação do Android e a barra inferior/superior do app**, ficando só o vídeo.
+  - Causa raiz: o WebView do Tauri/wry encerra na hora qualquer `requestFullscreen()` e não suporta `screen.orientation.lock()`, por isso as tentativas anteriores via JavaScript não funcionavam.
+  - Solução: ponte nativa em Kotlin (`MainActivity.kt` → `window.CkourseNative`) que força paisagem (gira para os dois lados), ativa o modo imersivo (as barras só aparecem com um deslize e somem de novo), ocupa a área do notch e mantém a tela ligada durante o vídeo.
+  - O botão/gesto **voltar** sai da tela cheia (antes saía da página).
+  - O modo imersivo é reaplicado ao voltar de notificações, diálogos ou de outro app.
+  - Corrigido um `transform` residual da animação de entrada da página do curso que impedia o player de cobrir a tela inteira.
+- **Desktop**: o botão de tela cheia da janela (barra superior) não faz mais o player entrar em modo "tela cheia" por engano.
+- **Player**: os botões de avançar/voltar respeitam a configuração de segundos de pulo alterada durante a reprodução (antes ficavam com o valor antigo).
+- **Smart Merge apagava progresso entre dispositivos**: trocar de aula atualizava o `updated_at` de **todas** as aulas do curso, fazendo com que, no merge, elas sobrescrevessem aulas concluídas/posições mais recentes de outro dispositivo. Agora só as aulas que realmente mudam são atualizadas.
+- **Backup podia subir banco corrompido**: o upload lia o arquivo `.db` direto do disco depois de liberar o lock (podia pegar uma escrita no meio). Agora usa um snapshot consistente (`VACUUM INTO`).
+- **Um dispositivo sobrescrevia o progresso do outro na nuvem**: o backup enviava o banco local sem olhar se outro aparelho tinha enviado algo depois. Agora o fluxo é *pull → merge → push*: se a nuvem mudou desde o último sincronismo, mescla antes de enviar.
+- **`gdrive_last_sync_time` nunca era gravado**, o que fazia o app baixar e mesclar o banco inteiro a cada abertura. Agora é registrado após cada envio/restauração.
+- Várias alterações (editar curso, resetar progresso, importar, excluir, duração das aulas) não agendavam o envio para a nuvem.
+
+### Adicionado
+- **Persistência à prova de perda de dados**:
+  - A posição do vídeo é salva a cada 10s durante a reprodução e imediatamente quando o app vai para segundo plano. Antes era salva só no pause/troca de aula, então o Android matar o app no meio do vídeo perdia o progresso.
+  - Alterações pendentes de envio ficam marcadas em disco (`localStorage`) e são enviadas na hora quando o app vai para segundo plano/minimiza, ou na próxima abertura caso o app tenha sido fechado/morto ou estivesse sem internet.
+  - O banco baixado da nuvem é validado (`PRAGMA quick_check`) e o merge é **atômico** (transação: aplica tudo ou nada). Se a cópia da nuvem estiver corrompida, a cópia local boa a substitui.
+  - Backup, restauração e merge nunca rodam em paralelo (lock global no backend).
+- **Girar o celular para paisagem com o vídeo tocando entra em tela cheia automaticamente** (como no YouTube).
+- **CI de validação** (`.github/workflows/ci.yml`): todo push em branch de trabalho e PR roda typecheck/build do frontend, `cargo check` e build do APK Android (disponível como artifact), antes de chegar na `main`.
+- Barra de navegação inferior do mobile respeita a área de gestos do Android (`safe-area-inset-bottom`).
+
+### Alterado
+- Indicador "Sincronizando nuvem..." traduzido (i18n) e exibido só quando há sincronismo de fato.
+- Removido do repositório um APK antigo gerado localmente (`Ckourse-Mobile-Galaxy.apk`). O APK oficial é sempre o anexado na release do GitHub. `*.apk` e `*.aab` adicionados ao `.gitignore`.
+
+---
+
 ## [1.11.0] - 2026-07-12
 
 ### Adicionado

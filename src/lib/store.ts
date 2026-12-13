@@ -16,10 +16,28 @@ import type {
   SearchResult,
 } from "@/types";
 
+// ---------------------------------------------------------------------------
+// Sincronismo com o Google Drive (offline-first)
+//
+// Toda escrita local marca o banco como "sujo" (flag persistida em
+// localStorage, então sobrevive ao app ser morto pelo Android). O envio para a
+// nuvem acontece:
+//   - 15s depois da última alteração (debounce);
+//   - imediatamente quando o app vai para segundo plano / é minimizado
+//     (`flushPendingSync`, chamado no App);
+//   - na inicialização, se ainda houver alterações pendentes.
+// O backend sempre faz pull+merge antes do push quando a nuvem mudou, então
+// um dispositivo nunca sobrescreve as alterações de outro.
+// ---------------------------------------------------------------------------
+
+const SYNC_DEBOUNCE_MS = 15000;
+const SYNC_DIRTY_KEY = "ckourse:sync-dirty";
+const BACKGROUND_FLUSH_MIN_INTERVAL_MS = 60000;
+let lastBackgroundFlush = 0;
+
 let syncTimeout: ReturnType<typeof setTimeout> | null = null;
+let syncInFlight: Promise<void> | null = null;
 const syncListeners: Set<(syncing: boolean) => void> = new Set();
-
-
 
 export function onSyncStateChange(listener: (syncing: boolean) => void): () => void {
   syncListeners.add(listener);
@@ -30,20 +48,97 @@ function notifySync(state: boolean) {
   syncListeners.forEach(l => l(state));
 }
 
-export function triggerDebouncedSync() {
-  if (syncTimeout) {
-    clearTimeout(syncTimeout);
+function setSyncDirty(dirty: boolean) {
+  try {
+    if (dirty) localStorage.setItem(SYNC_DIRTY_KEY, String(Date.now()));
+    else localStorage.removeItem(SYNC_DIRTY_KEY);
+  } catch {
+    // localStorage indisponível — o debounce em memória continua funcionando
   }
-  syncTimeout = setTimeout(async () => {
+}
+
+/** Há alterações locais que ainda não foram enviadas para a nuvem? */
+export function isSyncDirty(): boolean {
+  try {
+    return localStorage.getItem(SYNC_DIRTY_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** Executa um envio (pull+merge+push no backend). Envios nunca rodam em paralelo. */
+function runSync(): Promise<void> {
+  if (syncInFlight) {
+    // Já existe um envio rodando: encadeia outro se algo mudou nesse meio tempo.
+    return syncInFlight.then(() => (isSyncDirty() ? runSync() : undefined));
+  }
+  // Limpa a flag ANTES de enviar: se algo for escrito durante o envio, a flag
+  // volta a ficar suja e um novo envio é agendado.
+  setSyncDirty(false);
+  syncInFlight = (async () => {
+    notifySync(true);
     try {
-      notifySync(true);
       await invoke("backup_database_to_drive");
     } catch (e) {
+      // Sem conta conectada, offline, etc. Mantém pendente para a próxima tentativa.
+      setSyncDirty(true);
       console.log("Auto-sync skipped or failed:", e);
     } finally {
       notifySync(false);
+      syncInFlight = null;
     }
-  }, 15000);
+  })();
+  return syncInFlight;
+}
+
+/** Sincroniza agora (pull+merge+push), independente do debounce. */
+export function syncNow(): Promise<void> {
+  if (syncTimeout) {
+    clearTimeout(syncTimeout);
+    syncTimeout = null;
+  }
+  return runSync();
+}
+
+export function triggerDebouncedSync() {
+  setSyncDirty(true);
+  if (syncTimeout) {
+    clearTimeout(syncTimeout);
+    syncTimeout = null;
+  }
+  // App em segundo plano (Android pode matar o processo a qualquer momento,
+  // e timers ficam congelados): envia já, sem debounce. Limitado a 1 envio por
+  // minuto (ex.: vídeo tocando com a janela minimizada salva a posição a cada 10s).
+  if (
+    typeof document !== "undefined" &&
+    document.visibilityState === "hidden" &&
+    Date.now() - lastBackgroundFlush > BACKGROUND_FLUSH_MIN_INTERVAL_MS
+  ) {
+    lastBackgroundFlush = Date.now();
+    void flushPendingSync();
+    return;
+  }
+  syncTimeout = setTimeout(() => {
+    syncTimeout = null;
+    void runSync();
+  }, SYNC_DEBOUNCE_MS);
+}
+
+/**
+ * Envia imediatamente o que estiver pendente (app indo para segundo plano,
+ * minimizado ou prestes a ser fechado). Nunca espera mais que `timeoutMs`.
+ */
+export async function flushPendingSync(timeoutMs = 10000): Promise<void> {
+  if (syncTimeout) {
+    clearTimeout(syncTimeout);
+    syncTimeout = null;
+  }
+  if (!isSyncDirty() && !syncInFlight) return;
+  const work = isSyncDirty() ? runSync() : syncInFlight!;
+  await Promise.race([
+    work.catch(() => {}),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
 }
 
 export async function getCourses(): Promise<Course[]> {
@@ -64,7 +159,9 @@ export async function importCourse(
   parsed: ParsedCourse,
   config: SaveCourseConfig,
 ): Promise<number> {
-  return invoke<number>("import_course", { parsed, config });
+  const id = await invoke<number>("import_course", { parsed, config });
+  triggerDebouncedSync();
+  return id;
 }
 
 export async function updateCourse(
@@ -74,15 +171,18 @@ export async function updateCourse(
   accentColor: string,
   category: string,
 ): Promise<void> {
-  return invoke("update_course", { courseId, title, author, accentColor, category });
+  await invoke("update_course", { courseId, title, author, accentColor, category });
+  triggerDebouncedSync();
 }
 
 export async function resetCourseProgress(courseId: number): Promise<void> {
-  return invoke("reset_course_progress", { courseId });
+  await invoke("reset_course_progress", { courseId });
+  triggerDebouncedSync();
 }
 
 export async function deleteCourse(courseId: number): Promise<void> {
-  return invoke("delete_course", { courseId });
+  await invoke("delete_course", { courseId });
+  triggerDebouncedSync();
 }
 
 export async function toggleLessonCompleted(
@@ -97,7 +197,8 @@ export async function updateLessonDuration(
   lessonId: number,
   duration: number,
 ): Promise<void> {
-  return invoke("update_lesson_duration", { lessonId, duration });
+  await invoke("update_lesson_duration", { lessonId, duration });
+  triggerDebouncedSync();
 }
 
 export async function saveLessonPosition(

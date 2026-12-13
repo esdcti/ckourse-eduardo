@@ -19,3 +19,10 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Ponte JavaScript da tela cheia nativa do player (window.CkourseNative).
+# Sem esta regra o R8 remove/renomeia os métodos em builds minificados.
+-keepclassmembers class com.ckourse.app.MainActivity$NativeBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keepattributes JavascriptInterface

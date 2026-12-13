@@ -85,5 +85,6 @@ src-tauri/src/
 - Não commite chaves de API ou tokens de billing
 - Não faça verificação de licença apenas no frontend (pode ser bypassed)
 - Não assuma que o usuário tem conexão com internet
-- Não force orientação landscape — o app deve funcionar em portrait e landscape
+- Não force orientação landscape no app inteiro — ele deve funcionar em portrait e landscape. A única exceção é o vídeo em tela cheia, que trava em paisagem via ponte nativa (`window.CkourseNative`, ver `AGENTS.md` na raiz) e libera ao sair
+- Não use `requestFullscreen()`/`screen.orientation.lock()` no Android: o WebView do wry não suporta; use a ponte nativa
 - Não ignore as guidelines do Material Design para gestos e navegação

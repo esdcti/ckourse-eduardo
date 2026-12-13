@@ -1,0 +1,105 @@
+name: CI (validação de branches)
+
+# Valida branches de trabalho e PRs ANTES de irem para a main (que dispara a
+# release automática). Nada é publicado aqui: o APK de teste fica disponível
+# como artifact da execução.
+on:
+  push:
+    branches-ignore:
+      - main
+    paths-ignore:
+      - "*.md"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop-check:
+    name: Frontend (tsc + vite) e Rust (cargo check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Linux deps do Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend (tsc + vite)
+        run: npm run build
+
+      - name: Placeholders dos sidecars (ffmpeg/ffprobe)
+        run: |
+          mkdir -p src-tauri/binaries
+          TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
+          touch "src-tauri/binaries/ffprobe-$TRIPLE" "src-tauri/binaries/ffmpeg-$TRIPLE"
+
+      - name: cargo check
+        working-directory: src-tauri
+        run: cargo check
+
+  android-build:
+    name: Android APK (debug, aarch64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Android APK
+        run: npx tauri android build --debug --target aarch64
+
+      - name: Upload APK (artifact de teste)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ckourse-android-debug-apk
+          path: src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+          retention-days: 14

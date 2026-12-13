@@ -304,6 +304,35 @@ function CourseDetailInner({
     };
   }, [activeLesson?.id]);
 
+  // Persistência contínua da posição: salva a cada 10s enquanto o vídeo avança e
+  // imediatamente quando o app vai para segundo plano. Sem isso, se o Android
+  // matar o app durante a reprodução, a posição desde o último pause era perdida.
+  useEffect(() => {
+    if (!activeLesson) return;
+    const lessonId = activeLesson.id;
+    let lastSaved = -1;
+    const persist = () => {
+      const time = videoTimeRef.current;
+      if (time > 0 && Math.abs(time - lastSaved) >= 1) {
+        lastSaved = time;
+        saveLessonPosition(lessonId, time).catch((err) =>
+          console.error("saveLessonPosition failed", err),
+        );
+      }
+    };
+    const interval = setInterval(persist, 10000);
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") persist();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", persist);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", persist);
+    };
+  }, [activeLesson?.id]);
+
   // Pause video when navigating away (keep-alive hides the page but keeps it mounted)
   useEffect(() => {
     if (!isVisible) {
@@ -671,7 +700,9 @@ function CourseDetailInner({
           className="flex flex-1 flex-col gap-4"
           style={{
             opacity: mounted ? 1 : 0,
-            transform: mounted ? "translateY(0)" : "translateY(12px)",
+            // "none" (e não translateY(0)) depois da animação: qualquer transform
+            // num ancestral quebra o `position: fixed` da tela cheia do player no Android.
+            transform: mounted ? "none" : "translateY(12px)",
             transition: `opacity 600ms ${EASE_OUT} 80ms, transform 600ms ${EASE_OUT} 80ms`,
           }}
         >

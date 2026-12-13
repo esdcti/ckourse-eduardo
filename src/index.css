@@ -243,3 +243,13 @@
     transform: translateY(0) scale(1);
   }
 }
+/* Vídeo em tela cheia (Android nativo ou DOM): esconde toda a UI do app
+   (barra superior e navegação inferior) para ficar só o vídeo. */
+html[data-video-fullscreen],
+html[data-video-fullscreen] body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+html[data-video-fullscreen] [data-app-chrome] {
+  display: none !important;
+}

@@ -19,7 +19,7 @@ import {
 import { UpdateBanner } from "@/components/UpdateBanner";
 import { YoutubeDownloadBanner } from "@/components/YoutubeDownloadBanner";
 import { YoutubeDownloadContext, useYoutubeDownloadProvider } from "@/hooks/useYoutubeDownload";
-import { I18nContext, getTranslations, type Locale } from "@/lib/i18n";
+import { I18nContext, getTranslations, useI18n, type Locale } from "@/lib/i18n";
 
 function routeKey(pathname: string, search: string): string {
   if (pathname.startsWith("/course/")) {
@@ -104,9 +104,17 @@ function KeepAliveRoutes() {
 
 import { invoke } from "@tauri-apps/api/core";
 
-import { onSyncStateChange } from "@/lib/store";
+import { flushPendingSync, isSyncDirty, onSyncStateChange, syncNow } from "@/lib/store";
 
+/**
+ * Sincronismo com a nuvem:
+ *  - na inicialização: envia se a nuvem mudou (o backend faz pull+merge antes)
+ *    ou se ficaram alterações locais pendentes da sessão anterior;
+ *  - ao ir para segundo plano / minimizar / fechar: envia o que estiver pendente
+ *    na hora, sem esperar o debounce (no Android o app pode ser morto a qualquer momento).
+ */
 function StartupSync() {
+  const t = useI18n();
   const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {
@@ -114,34 +122,50 @@ function StartupSync() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     async function check() {
       try {
-        setSyncing(true);
-        const status = await invoke<{needs_sync: boolean, drive_modified_time: string | null}>("check_drive_sync_status");
-        if (status.needs_sync) {
-          // Download and merge
-          await invoke("restore_database_from_drive");
-          // Upload merged state back
-          await invoke("backup_database_to_drive");
+        const status = await invoke<{ needs_sync: boolean; drive_modified_time: string | null }>(
+          "check_drive_sync_status",
+        );
+        if (cancelled) return;
+        if (status.needs_sync || isSyncDirty()) {
+          await syncNow();
         }
       } catch (e) {
+        // Conta do Drive não conectada ou sem internet: nada a fazer.
         console.log("Startup sync skipped or failed:", e);
-      } finally {
-        setSyncing(false);
       }
     }
     check();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") void flushPendingSync();
+    };
+    const onPageHide = () => void flushPendingSync();
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+    };
   }, []);
 
   if (!syncing) return null;
-  
+
   return (
-    <div className="fixed top-4 right-4 bg-zinc-800/80 text-white px-3 py-1.5 rounded-full text-xs font-medium z-[9999] flex items-center gap-2 backdrop-blur-md shadow-lg border border-zinc-700/50">
+    <div className="fixed top-4 right-4 bg-zinc-800/80 text-white px-3 py-1.5 rounded-full text-xs font-medium z-[9999] flex items-center gap-2 backdrop-blur-md shadow-lg border border-zinc-700/50 pointer-events-none">
       <span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse"></span>
-      Sincronizando nuvem...
+      {t.syncingCloud}
     </div>
   );
 }
+
 function App() {
   const settingsCtx = useSettingsProvider();
   const updaterCtx = useUpdaterProvider();

@@ -32,3 +32,6 @@ dist-ssr
 # Specific files
 lemonsqueezy.txt
 ckourse-backup.db
+# Builds Android: o APK oficial é gerado pelo GitHub Actions e anexado na release
+*.apk
+*.aab

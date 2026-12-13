@@ -33,7 +33,7 @@ Adaptar a UI para funcionar bem em telas touch.
 | 2.4 | Adaptar player de vídeo (controles touch-friendly) | Média | ✅ |
 | 2.5 | Remover elementos desktop-only (sidebar, drag region, fullscreen toggle) | Baixa | ✅ |
 | 2.6 | Testar gestos (swipe back, scroll, pinch) | Baixa | ✅ |
-| 2.7 | Orientação de Tela (Landscape no vídeo) | Baixa | ✅ (API de Screen Orientation) |
+| 2.7 | Orientação de Tela (Landscape no vídeo) | Baixa | ✅ (ponte nativa `MainActivity.kt`: paisagem + modo imersivo, v1.12.0) |
 
 ---
 

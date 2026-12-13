@@ -432,87 +432,390 @@ pub async fn check_drive_sync_status(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Sincronismo com o Google Drive (Smart Merge, offline-first)
+//
+// Fluxo de `backup_database_to_drive` (pull → merge → push):
+//   1. Se o arquivo na nuvem mudou desde o último sincronismo deste dispositivo
+//      (`gdrive_last_sync_time`), baixa e mescla ANTES de enviar. Assim um
+//      dispositivo nunca sobrescreve na nuvem o que outro enviou.
+//   2. Gera um snapshot consistente com `VACUUM INTO` (ler o .db direto podia
+//      pegar o arquivo no meio de uma escrita/checkpoint e subir um banco corrompido).
+//   3. Envia e grava o `modifiedTime` retornado como `gdrive_last_sync_time`.
+//
+// O merge valida o arquivo baixado (`PRAGMA quick_check`) e roda inteiro dentro
+// de uma transação: ou aplica tudo, ou nada.
+// ---------------------------------------------------------------------------
+
+const LAST_SYNC_KEY: &str = "gdrive_last_sync_time";
+
+/// Serializa backup/restore/merge: o sincronismo da inicialização, o debounce
+/// do frontend e os botões manuais nunca rodam ao mesmo tempo.
+fn sync_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn sync_http_client() -> Result<Client, String> {
+    Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("Falha ao criar HTTP client: {}", e))
+}
+
+/// Envia uma requisição autenticada; em 401 renova o token e tenta de novo uma vez.
+async fn send_authed<F>(
+    state: &tauri::State<'_, DbState>,
+    token: &mut String,
+    build: F,
+) -> Result<reqwest::Response, String>
+where
+    F: Fn(&str) -> reqwest::RequestBuilder,
+{
+    let res = build(token.as_str()).send().await.map_err(|e| e.to_string())?;
+    if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+        *token = force_refresh_token(state).await?;
+        return build(token.as_str()).send().await.map_err(|e| e.to_string());
+    }
+    Ok(res)
+}
+
+/// Localiza o banco na appDataFolder (o mais recente, caso existam duplicados).
+async fn find_remote_db(
+    client: &Client,
+    state: &tauri::State<'_, DbState>,
+    token: &mut String,
+) -> Result<Option<AppDataFile>, String> {
+    let url = "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name='ckourse.db'&fields=files(id,modifiedTime)&orderBy=modifiedTime%20desc";
+    let res = send_authed(state, token, |t| client.get(url).bearer_auth(t)).await?;
+    if !res.status().is_success() {
+        return Err(format!("Erro ao buscar backup: {}", res.text().await.unwrap_or_default()));
+    }
+    let list: AppDataList = res.json().await.map_err(|e| e.to_string())?;
+    Ok(list.files.into_iter().next())
+}
+
+fn read_setting(state: &tauri::State<'_, DbState>, key: &str) -> Result<Option<String>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let settings = db::get_all_settings(&conn).map_err(|e| e.to_string())?;
+    Ok(settings.into_iter().find(|(k, _)| k == key).map(|(_, v)| v))
+}
+
+fn write_setting(state: &tauri::State<'_, DbState>, key: &str, value: &str) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    db::set_setting(&conn, key, value).map_err(|e| e.to_string())
+}
+
+/// Gera uma cópia consistente e autocontida do banco (sem -wal/-shm).
+fn snapshot_database(state: &tauri::State<'_, DbState>, dest: &std::path::Path) -> Result<(), String> {
+    let _ = std::fs::remove_file(dest);
+    let dest_str = dest.to_str().ok_or("Caminho inválido para o snapshot do banco")?;
+    {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("VACUUM INTO ?1", rusqlite::params![dest_str])
+            .map_err(|e| format!("Erro ao gerar snapshot do banco: {}", e))?;
+    }
+    // Garante que o arquivo enviado não dependa de um -wal separado.
+    let snap = rusqlite::Connection::open(dest).map_err(|e| format!("Erro ao abrir snapshot: {}", e))?;
+    snap.execute_batch("PRAGMA journal_mode = DELETE;")
+        .map_err(|e| format!("Erro ao preparar snapshot: {}", e))?;
+    Ok(())
+}
+
+fn remove_sqlite_files(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+    }
+}
+
+enum MergeError {
+    /// O arquivo da nuvem está corrompido/não é um banco do Ckourse.
+    CorruptRemote(String),
+    Other(String),
+}
+
+impl From<MergeError> for String {
+    fn from(e: MergeError) -> String {
+        match e {
+            MergeError::CorruptRemote(s) | MergeError::Other(s) => s,
+        }
+    }
+}
+
+/// Confere a integridade do banco baixado antes de mesclar qualquer coisa.
+fn validate_downloaded_db(path: &std::path::Path) -> Result<(), MergeError> {
+    let corrupt = |msg: String| MergeError::CorruptRemote(msg);
+    let c = rusqlite::Connection::open(path)
+        .map_err(|e| corrupt(format!("Banco da nuvem ilegível: {}", e)))?;
+    let check: String = c
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| corrupt(format!("Banco da nuvem ilegível: {}", e)))?;
+    if check != "ok" {
+        return Err(corrupt(format!("Banco da nuvem corrompido ({}). Merge cancelado.", check)));
+    }
+    let has_lessons: bool = c
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'lessons'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| corrupt(e.to_string()))?;
+    if !has_lessons {
+        return Err(corrupt("Arquivo da nuvem não é um banco do Ckourse.".to_string()));
+    }
+    Ok(())
+}
+
+/// Baixa o banco da nuvem e mescla no local (com backup de segurança antes).
+async fn download_and_merge(
+    client: &Client,
+    state: &tauri::State<'_, DbState>,
+    data_dir: &std::path::Path,
+    token: &mut String,
+    file_id: &str,
+) -> Result<(), MergeError> {
+    let url = format!("https://www.googleapis.com/drive/v3/files/{}?alt=media", file_id);
+    let res = send_authed(state, token, |t| client.get(&url).bearer_auth(t))
+        .await
+        .map_err(MergeError::Other)?;
+    if !res.status().is_success() {
+        return Err(MergeError::Other(format!(
+            "Erro ao fazer download do backup: {}",
+            res.text().await.unwrap_or_default()
+        )));
+    }
+    let bytes = res.bytes().await.map_err(|e| MergeError::Other(e.to_string()))?;
+    if bytes.is_empty() {
+        return Err(MergeError::CorruptRemote("Backup da nuvem está vazio.".to_string()));
+    }
+
+    // Backup de segurança local (snapshot consistente) antes de mexer no banco.
+    let safety_backup_path = data_dir.join("ckourse_safety_backup.db");
+    if let Err(e) = snapshot_database(state, &safety_backup_path) {
+        crate::debug_log::log(format!("[sync] falha no backup de segurança: {}", e));
+    }
+
+    let temp_db_path = data_dir.join("ckourse_restored.db");
+    remove_sqlite_files(&temp_db_path);
+    tokio::fs::write(&temp_db_path, &bytes)
+        .await
+        .map_err(|e| MergeError::Other(format!("Erro ao salvar banco baixado: {}", e)))?;
+
+    let result = validate_downloaded_db(&temp_db_path)
+        .and_then(|_| merge_remote_file(state, &temp_db_path).map_err(MergeError::Other));
+    remove_sqlite_files(&temp_db_path);
+    result
+}
+
+/// Anexa o banco baixado e aplica o Smart Merge dentro de uma transação.
+fn merge_remote_file(state: &tauri::State<'_, DbState>, temp_db_path: &std::path::Path) -> Result<(), String> {
+    let path_str = temp_db_path.to_str().ok_or("Caminho inválido do banco baixado")?;
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+
+    // Detach caso tenha ficado anexado por um erro anterior
+    let _ = conn.execute_batch("DETACH DATABASE remote;");
+    conn.execute("ATTACH DATABASE ?1 AS remote", rusqlite::params![path_str])
+        .map_err(|e| format!("Erro ao anexar banco remoto: {}", e))?;
+
+    let result = (|| -> Result<(), String> {
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("Erro ao iniciar transação de merge: {}", e))?;
+        match merge_attached_remote(&conn) {
+            Ok(()) => conn
+                .execute_batch("COMMIT;")
+                .map_err(|e| format!("Erro ao confirmar merge: {}", e)),
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    })();
+
+    let _ = conn.execute_batch("DETACH DATABASE remote;");
+    result
+}
+
+/// SMART MERGE: registros mais novos (updated_at) vencem; entidades aditivas
+/// (favoritos, bookmarks, anotações novas...) usam INSERT OR IGNORE.
+fn merge_attached_remote(conn: &rusqlite::Connection) -> Result<(), String> {
+    // 1. Merge Courses (update local if remote is newer)
+    conn.execute_batch("
+        UPDATE courses AS local_c SET
+            title = remote_c.title,
+            author = remote_c.author,
+            accent_color = remote_c.accent_color,
+            category = remote_c.category,
+            description = remote_c.description,
+            thumbnail_path = remote_c.thumbnail_path,
+            folder_path = remote_c.folder_path,
+            last_watched = remote_c.last_watched,
+            updated_at = remote_c.updated_at
+        FROM remote.courses AS remote_c
+        WHERE local_c.id = remote_c.id AND remote_c.updated_at > local_c.updated_at;
+    ").map_err(|e| format!("Erro ao mesclar courses: {}", e))?;
+
+    // 2. Insert Missing Courses
+    conn.execute_batch("
+        INSERT OR IGNORE INTO courses (id, title, author, accent_color, category, description, thumbnail_path, folder_path, last_watched, created_at, updated_at)
+        SELECT id, title, author, accent_color, category, description, thumbnail_path, folder_path, last_watched, created_at, updated_at
+        FROM remote.courses;
+    ").map_err(|e| format!("Erro ao inserir novos courses: {}", e))?;
+
+    // 3. Merge Sections (Insert Missing)
+    conn.execute_batch("
+        INSERT OR IGNORE INTO sections (id, course_id, title, sort_order)
+        SELECT id, course_id, title, sort_order FROM remote.sections;
+    ").map_err(|e| format!("Erro ao inserir novas sections: {}", e))?;
+
+    // 4. Merge Lessons (Update if remote is newer)
+    // Backups antigos podem não ter a coluna updated_at
+    let has_updated_at: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('lessons', 'remote') WHERE name = 'updated_at'",
+        [],
+        |row| row.get(0),
+    ).unwrap_or(false);
+
+    if has_updated_at {
+        conn.execute_batch("
+            UPDATE lessons AS local_l SET
+                completed = remote_l.completed,
+                is_last_watched = remote_l.is_last_watched,
+                duration = remote_l.duration,
+                last_position = remote_l.last_position,
+                updated_at = remote_l.updated_at
+            FROM remote.lessons AS remote_l
+            WHERE local_l.id = remote_l.id AND remote_l.updated_at > local_l.updated_at;
+        ").map_err(|e| format!("Erro ao mesclar lessons: {}", e))?;
+
+        // 5. Insert Missing Lessons
+        conn.execute_batch("
+            INSERT OR IGNORE INTO lessons (id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position, updated_at)
+            SELECT id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position, updated_at
+            FROM remote.lessons;
+        ").map_err(|e| format!("Erro ao inserir novas lessons (com updated_at): {}", e))?;
+    } else {
+        conn.execute_batch("
+            INSERT OR IGNORE INTO lessons (id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position)
+            SELECT id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position
+            FROM remote.lessons;
+        ").map_err(|e| format!("Erro ao inserir novas lessons (sem updated_at): {}", e))?;
+    }
+
+    // 6. Merge Notes (Update if remote is newer)
+    conn.execute_batch("
+        UPDATE notes AS local_n SET
+            content = remote_n.content,
+            updated_at = remote_n.updated_at
+        FROM remote.notes AS remote_n
+        WHERE local_n.id = remote_n.id AND remote_n.updated_at > local_n.updated_at;
+    ").map_err(|e| format!("Erro ao mesclar notes: {}", e))?;
+
+    // 7. Insert Missing Notes
+    conn.execute_batch("
+        INSERT OR IGNORE INTO notes (id, course_id, lesson_id, lesson_title, content, created_at, updated_at)
+        SELECT id, course_id, lesson_id, lesson_title, content, created_at, updated_at FROM remote.notes;
+    ").map_err(|e| format!("Erro ao inserir novas notes: {}", e))?;
+
+    // 8. Additive Sync: Bookmarks, Favorites, Activity Log, Subtitles, Resources, Tags
+    conn.execute_batch("
+        INSERT OR IGNORE INTO bookmarks (id, course_id, created_at) SELECT id, course_id, created_at FROM remote.bookmarks;
+        INSERT OR IGNORE INTO favorites (id, lesson_id, created_at) SELECT id, lesson_id, created_at FROM remote.favorites;
+        INSERT OR IGNORE INTO activity_log (date) SELECT date FROM remote.activity_log;
+        INSERT OR IGNORE INTO subtitles (id, lesson_id, path, language, is_positional_match) SELECT id, lesson_id, path, language, is_positional_match FROM remote.subtitles;
+        INSERT OR IGNORE INTO resources (id, course_id, lesson_id, title, path, resource_type) SELECT id, course_id, lesson_id, title, path, resource_type FROM remote.resources;
+        INSERT OR IGNORE INTO course_tags (id, course_id, tag) SELECT id, course_id, tag FROM remote.course_tags;
+    ").map_err(|e| format!("Erro ao inserir entidades aditivas: {}", e))?;
+
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn backup_database_to_drive(
     portable_state: tauri::State<'_, crate::portable::PortableState>,
     state: tauri::State<'_, DbState>,
 ) -> Result<String, String> {
+    let _guard = sync_lock().lock().await;
+    let client = sync_http_client()?;
     let mut token = get_valid_token(&state).await?;
-    let client = Client::new();
+    let data_dir = portable_state.data_dir.clone();
 
-    let db_path = portable_state.data_dir.join("ckourse.db");
-
-    // Force WAL checkpoint so all data is written to the .db file
-    {
-        let _conn = state.conn.lock().map_err(|e| e.to_string())?;
-        _conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(|e| format!("Erro ao sincronizar banco: {}", e))?;
-    }
-
-    let file_bytes = tokio::fs::read(&db_path).await.map_err(|e| format!("Erro ao ler banco local: {}", e))?;
-
-    let search_url = "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name='ckourse.db'";
-    let mut search_res = client.get(search_url)
-        .header("Authorization", format!("Bearer {}", token))
-        .send().await.map_err(|e| e.to_string())?;
-
-    if search_res.status() == 401 {
-        token = force_refresh_token(&state).await?;
-        search_res = client.get(search_url)
-            .header("Authorization", format!("Bearer {}", token))
-            .send().await.map_err(|e| e.to_string())?;
-    }
-
-    if !search_res.status().is_success() {
-        return Err(format!("Erro ao buscar backup: {}", search_res.text().await.unwrap_or_default()));
-    }
-    
-    let search_data: AppDataList = search_res.json().await.map_err(|e| e.to_string())?;
-    let existing_file_id = search_data.files.first().map(|f| f.id.clone());
-
-    if let Some(file_id) = existing_file_id {
-        let upload_url = format!("https://www.googleapis.com/upload/drive/v3/files/{}?uploadType=media", file_id);
-        let res = client.patch(&upload_url)
-            .header("Authorization", format!("Bearer {}", token))
-            .header("Content-Type", "application/octet-stream")
-            .body(file_bytes)
-            .send().await.map_err(|e| e.to_string())?;
-        
-        if res.status().is_success() {
-            Ok("Backup atualizado com sucesso!".to_string())
-        } else {
-            Err(format!("Erro ao atualizar backup: {}", res.text().await.unwrap_or_default()))
+    // 1. Pull + merge se a nuvem mudou desde o último sincronismo deste dispositivo
+    let remote = find_remote_db(&client, &state, &mut token).await?;
+    let last_sync = read_setting(&state, LAST_SYNC_KEY)?;
+    let mut merged = false;
+    if let Some(file) = &remote {
+        if file.modified_time.is_none() || file.modified_time != last_sync {
+            match download_and_merge(&client, &state, &data_dir, &mut token, &file.id).await {
+                Ok(()) => merged = true,
+                // Nuvem corrompida: o banco local é a cópia boa, segue e sobrescreve.
+                Err(MergeError::CorruptRemote(msg)) => {
+                    crate::debug_log::log(format!("[sync] backup remoto inválido, será sobrescrito: {}", msg));
+                }
+                Err(MergeError::Other(msg)) => return Err(msg),
+            }
         }
+    }
+
+    // 2. Snapshot consistente do banco local
+    let snapshot_path = data_dir.join("ckourse_upload.db");
+    snapshot_database(&state, &snapshot_path)?;
+    let file_bytes = tokio::fs::read(&snapshot_path).await;
+    remove_sqlite_files(&snapshot_path);
+    let file_bytes = file_bytes.map_err(|e| format!("Erro ao ler snapshot do banco: {}", e))?;
+
+    // 3. Upload (cria o arquivo na appDataFolder se ainda não existir)
+    let file_id = match remote {
+        Some(f) => f.id,
+        None => {
+            let metadata_url = "https://www.googleapis.com/drive/v3/files";
+            let res = send_authed(&state, &mut token, |t| {
+                client.post(metadata_url).bearer_auth(t).json(&serde_json::json!({
+                    "name": "ckourse.db",
+                    "parents": ["appDataFolder"]
+                }))
+            })
+            .await?;
+            if !res.status().is_success() {
+                return Err(format!("Erro ao criar metadados do backup: {}", res.text().await.unwrap_or_default()));
+            }
+            let created: AppDataFile = res.json().await.map_err(|e| e.to_string())?;
+            created.id
+        }
+    };
+
+    let upload_url = format!(
+        "https://www.googleapis.com/upload/drive/v3/files/{}?uploadType=media&fields=id,modifiedTime",
+        file_id
+    );
+    let res = send_authed(&state, &mut token, |t| {
+        client
+            .patch(&upload_url)
+            .bearer_auth(t)
+            .header("Content-Type", "application/octet-stream")
+            .body(file_bytes.clone())
+    })
+    .await?;
+
+    if !res.status().is_success() {
+        return Err(format!("Erro ao enviar backup: {}", res.text().await.unwrap_or_default()));
+    }
+
+    // 4. Registra o estado da nuvem que este dispositivo já conhece
+    if let Ok(uploaded) = res.json::<AppDataFile>().await {
+        if let Some(modified) = uploaded.modified_time {
+            write_setting(&state, LAST_SYNC_KEY, &modified)?;
+        }
+    }
+
+    Ok(if merged {
+        "Nuvem mesclada e backup atualizado com sucesso!".to_string()
     } else {
-        let metadata_url = "https://www.googleapis.com/drive/v3/files";
-        let metadata_res = client.post(metadata_url)
-            .header("Authorization", format!("Bearer {}", token))
-            .json(&serde_json::json!({
-                "name": "ckourse.db",
-                "parents": ["appDataFolder"]
-            }))
-            .send().await.map_err(|e| e.to_string())?;
-
-        if !metadata_res.status().is_success() {
-            return Err(format!("Erro ao criar metadados do backup: {}", metadata_res.text().await.unwrap_or_default()));
-        }
-
-        let metadata_data: AppDataFile = metadata_res.json().await.map_err(|e| e.to_string())?;
-        
-        let upload_url = format!("https://www.googleapis.com/upload/drive/v3/files/{}?uploadType=media", metadata_data.id);
-        let res = client.patch(&upload_url)
-            .header("Authorization", format!("Bearer {}", token))
-            .header("Content-Type", "application/octet-stream")
-            .body(file_bytes)
-            .send().await.map_err(|e| e.to_string())?;
-        
-        if res.status().is_success() {
-            // Update local last_sync_time if we get the modifiedTime, but patch doesn't return it easily unless fields are requested.
-            // We can just rely on the next startup check.
-            Ok("Backup criado com sucesso!".to_string())
-        } else {
-            Err(format!("Erro ao fazer upload do backup: {}", res.text().await.unwrap_or_default()))
-        }
-    }
+        "Backup atualizado com sucesso!".to_string()
+    })
 }
 
 #[tauri::command]
@@ -520,169 +823,22 @@ pub async fn restore_database_from_drive(
     portable_state: tauri::State<'_, crate::portable::PortableState>,
     state: tauri::State<'_, DbState>,
 ) -> Result<String, String> {
+    let _guard = sync_lock().lock().await;
+    let client = sync_http_client()?;
     let mut token = get_valid_token(&state).await?;
-    let client = Client::new();
+    let data_dir = portable_state.data_dir.clone();
 
-    let search_url = "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name='ckourse.db'";
-    let mut search_res = client.get(search_url)
-        .header("Authorization", format!("Bearer {}", token))
-        .send().await.map_err(|e| e.to_string())?;
+    let remote = find_remote_db(&client, &state, &mut token)
+        .await?
+        .ok_or_else(|| "Nenhum backup encontrado na nuvem.".to_string())?;
 
-    if search_res.status() == 401 {
-        token = force_refresh_token(&state).await?;
-        search_res = client.get(search_url)
-            .header("Authorization", format!("Bearer {}", token))
-            .send().await.map_err(|e| e.to_string())?;
+    download_and_merge(&client, &state, &data_dir, &mut token, &remote.id)
+        .await
+        .map_err(String::from)?;
+
+    if let Some(modified) = &remote.modified_time {
+        write_setting(&state, LAST_SYNC_KEY, modified)?;
     }
-
-    if !search_res.status().is_success() {
-        return Err(format!("Erro ao buscar backup: {}", search_res.text().await.unwrap_or_default()));
-    }
-    
-    let search_data: AppDataList = search_res.json().await.map_err(|e| e.to_string())?;
-    let existing_file_id = match search_data.files.first() {
-        Some(f) => f.id.clone(),
-        None => return Err("Nenhum backup encontrado na nuvem.".to_string()),
-    };
-
-    let download_url = format!("https://www.googleapis.com/drive/v3/files/{}?alt=media", existing_file_id);
-    let mut download_res = client.get(&download_url)
-        .header("Authorization", format!("Bearer {}", token))
-        .send().await.map_err(|e| e.to_string())?;
-
-    if download_res.status() == 401 {
-        token = force_refresh_token(&state).await?;
-        download_res = client.get(&download_url)
-            .header("Authorization", format!("Bearer {}", token))
-            .send().await.map_err(|e| e.to_string())?;
-    }
-
-    if !download_res.status().is_success() {
-        return Err(format!("Erro ao fazer download do backup: {}", download_res.text().await.unwrap_or_default()));
-    }
-
-    let bytes = download_res.bytes().await.map_err(|e| e.to_string())?;
-
-    let db_path = portable_state.data_dir.join("ckourse.db");
-
-    // SAFETY BACKUP: Ensure WAL is flushed and make a copy of the current database before overwriting it
-    {
-        if let Ok(mut _conn) = state.conn.lock() {
-            let _ = _conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        }
-    }
-    let safety_backup_path = portable_state.data_dir.join("ckourse_safety_backup.db");
-    let _ = std::fs::copy(&db_path, &safety_backup_path);
-
-    let temp_db_path = portable_state.data_dir.join("ckourse_restored.db");
-    std::fs::write(&temp_db_path, bytes).map_err(|e| format!("Erro ao salvar banco baixado: {}", e))?;
-
-    {
-        let _conn = state.conn.lock().map_err(|e| e.to_string())?;
-        
-        // Detach if previously left attached due to an error
-        let _ = _conn.execute_batch("DETACH DATABASE remote;");
-
-        // Ensure the downloaded database is intact and attach it
-        _conn.execute("ATTACH DATABASE ?1 AS remote", rusqlite::params![temp_db_path.to_str().unwrap()])
-            .map_err(|e| format!("Erro ao anexar banco remoto: {}", e))?;
-
-        // SMART MERGE LOGIC
-        // 1. Merge Courses (update local if remote is newer)
-        _conn.execute_batch("
-            UPDATE courses AS local_c SET
-                title = remote_c.title,
-                author = remote_c.author,
-                accent_color = remote_c.accent_color,
-                category = remote_c.category,
-                description = remote_c.description,
-                thumbnail_path = remote_c.thumbnail_path,
-                folder_path = remote_c.folder_path,
-                last_watched = remote_c.last_watched,
-                updated_at = remote_c.updated_at
-            FROM remote.courses AS remote_c
-            WHERE local_c.id = remote_c.id AND remote_c.updated_at > local_c.updated_at;
-        ").map_err(|e| format!("Erro ao mesclar courses: {}", e))?;
-
-        // 2. Insert Missing Courses
-        _conn.execute_batch("
-            INSERT OR IGNORE INTO courses (id, title, author, accent_color, category, description, thumbnail_path, folder_path, last_watched, created_at, updated_at)
-            SELECT id, title, author, accent_color, category, description, thumbnail_path, folder_path, last_watched, created_at, updated_at
-            FROM remote.courses;
-        ").map_err(|e| format!("Erro ao inserir novos courses: {}", e))?;
-
-        // 3. Merge Sections (Insert Missing)
-        _conn.execute_batch("
-            INSERT OR IGNORE INTO sections (id, course_id, title, sort_order)
-            SELECT id, course_id, title, sort_order FROM remote.sections;
-        ").map_err(|e| format!("Erro ao inserir novas sections: {}", e))?;
-
-        // 4. Merge Lessons (Update if remote is newer)
-        // Check if remote has updated_at column first (in case it's an old backup without it)
-        let has_updated_at: bool = _conn.query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info('lessons', 'remote') WHERE name = 'updated_at'",
-            [],
-            |row| row.get(0),
-        ).unwrap_or(false);
-
-        if has_updated_at {
-            _conn.execute_batch("
-                UPDATE lessons AS local_l SET
-                    completed = remote_l.completed,
-                    is_last_watched = remote_l.is_last_watched,
-                    duration = remote_l.duration,
-                    last_position = remote_l.last_position,
-                    updated_at = remote_l.updated_at
-                FROM remote.lessons AS remote_l
-                WHERE local_l.id = remote_l.id AND remote_l.updated_at > local_l.updated_at;
-            ").map_err(|e| format!("Erro ao mesclar lessons: {}", e))?;
-        }
-
-        // 5. Insert Missing Lessons
-        if has_updated_at {
-            _conn.execute_batch("
-                INSERT OR IGNORE INTO lessons (id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position, updated_at)
-                SELECT id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position, updated_at
-                FROM remote.lessons;
-            ").map_err(|e| format!("Erro ao inserir novas lessons (com updated_at): {}", e))?;
-        } else {
-            _conn.execute_batch("
-                INSERT OR IGNORE INTO lessons (id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position)
-                SELECT id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position
-                FROM remote.lessons;
-            ").map_err(|e| format!("Erro ao inserir novas lessons (sem updated_at): {}", e))?;
-        }
-
-        // 6. Merge Notes (Update if remote is newer)
-        _conn.execute_batch("
-            UPDATE notes AS local_n SET
-                content = remote_n.content,
-                updated_at = remote_n.updated_at
-            FROM remote.notes AS remote_n
-            WHERE local_n.id = remote_n.id AND remote_n.updated_at > local_n.updated_at;
-        ").map_err(|e| format!("Erro ao mesclar notes: {}", e))?;
-
-        // 7. Insert Missing Notes
-        _conn.execute_batch("
-            INSERT OR IGNORE INTO notes (id, course_id, lesson_id, lesson_title, content, created_at, updated_at)
-            SELECT id, course_id, lesson_id, lesson_title, content, created_at, updated_at FROM remote.notes;
-        ").map_err(|e| format!("Erro ao inserir novas notes: {}", e))?;
-
-        // 8. Additive Sync: Bookmarks, Favorites, Activity Log, Subtitles, Resources, Tags
-        _conn.execute_batch("
-            INSERT OR IGNORE INTO bookmarks (id, course_id, created_at) SELECT id, course_id, created_at FROM remote.bookmarks;
-            INSERT OR IGNORE INTO favorites (id, lesson_id, created_at) SELECT id, lesson_id, created_at FROM remote.favorites;
-            INSERT OR IGNORE INTO activity_log (date) SELECT date FROM remote.activity_log;
-            INSERT OR IGNORE INTO subtitles (id, lesson_id, path, language, is_positional_match) SELECT id, lesson_id, path, language, is_positional_match FROM remote.subtitles;
-            INSERT OR IGNORE INTO resources (id, course_id, lesson_id, title, path, resource_type) SELECT id, course_id, lesson_id, title, path, resource_type FROM remote.resources;
-            INSERT OR IGNORE INTO course_tags (id, course_id, tag) SELECT id, course_id, tag FROM remote.course_tags;
-        ").map_err(|e| format!("Erro ao inserir entidades aditivas: {}", e))?;
-
-        // Finally, detach the remote database
-        let _ = _conn.execute_batch("DETACH DATABASE remote;");
-    }
-
-    let _ = std::fs::remove_file(temp_db_path);
 
     Ok("Backup restaurado com sucesso! Atualize o app para ver os dados.".to_string())
 }

@@ -205,7 +205,7 @@ O Ckourse possui integração oficial com a API do Google Drive via OAuth2.
 
 **Cursos na Nuvem (Streaming):** Nas configurações, clique em "Conectar Conta do Google". Depois disso, você pode colar o link de qualquer pasta do seu Drive e o Ckourse vai importar todos os vídeos. O aplicativo possui um Proxy TCP Nativo em Rust rodando no próprio dispositivo (127.0.0.1) que converte requisições web para streams perfeitos do Google Drive. Ele garante estabilidade absoluta na reprodução (inclusive no WebView do Android), burlando a necessidade de baixar o vídeo inteiro e os limites anti-robô da plataforma.
 
-**Sincronismo Nuvem (Smart Sync):** O Ckourse é `offline-first` e possui um sistema avançado de mesclagem (Merge SQL). Quando você vincula a sua nuvem, o aplicativo vai fazer backup transparente do seu progresso pro Drive a cada alteração ou ao fechar. Se você abrir o Ckourse no celular ou em outro PC, ele baixa o banco mais atual e mescla os progressos sem apagar dados, garantindo zero perdas.
+**Sincronismo Nuvem (Smart Sync):** O Ckourse é `offline-first` e possui um sistema avançado de mesclagem (Merge SQL). Quando você vincula a sua nuvem, o aplicativo faz backup transparente do seu progresso pro Drive alguns segundos após cada alteração e imediatamente quando o app vai para segundo plano. Antes de cada envio, se outro dispositivo tiver enviado algo, o Ckourse baixa e mescla primeiro, então um aparelho nunca apaga o progresso do outro. O envio usa um snapshot consistente do banco, o merge é validado e atômico, e se algo ficar pendente (sem internet, app fechado) ele é enviado na próxima abertura.
 
 ---
 

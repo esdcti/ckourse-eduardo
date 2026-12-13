@@ -69,13 +69,13 @@ function AppShellInner({ children }: AppShellProps) {
   const effectiveCollapsed = isSmallScreen || collapsed;
 
   return (
-    <div className="flex h-screen flex-col bg-linear-to-b from-background to-sidebar text-foreground">
+    <div className="flex h-dvh flex-col bg-linear-to-b from-background to-sidebar text-foreground">
       <SquircleClipDefs />
 
       {/* Drag strip — provides window dragging and clears the traffic lights zone */}
-      <div data-tauri-drag-region className="h-7 w-full shrink-0" />
+      <div data-tauri-drag-region data-app-chrome className="h-7 w-full shrink-0" />
 
-      <header className="flex h-15 shrink-0 items-center">
+      <header data-app-chrome className="flex h-15 shrink-0 items-center">
         <div
           className="flex shrink-0 items-center px-3"
           style={{
@@ -243,7 +243,10 @@ function AppShellInner({ children }: AppShellProps) {
       </div>
 
       {/* Bottom Navigation for Mobile */}
-      <nav className="flex h-16 shrink-0 items-center justify-around border-t border-sidebar-border/30 bg-sidebar md:hidden">
+      <nav
+        data-app-chrome
+        className="flex h-[calc(4rem+env(safe-area-inset-bottom))] shrink-0 items-center justify-around border-t border-sidebar-border/30 bg-sidebar pb-[env(safe-area-inset-bottom)] md:hidden"
+      >
         {[...navigationItems, ...appItems].map((item) => {
           const Icon = item.icon;
           const isActive = location.pathname === item.path;

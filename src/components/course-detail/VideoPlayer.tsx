@@ -32,6 +32,12 @@ import type { Lesson, Subtitle, VideoPlayerHandle } from "@/types";
 import { getSubtitleVtt, getDebugLog, getRuntimePlatform } from "@/lib/store";
 import { EASE_OUT } from "@/lib/constants";
 import { useI18n } from "@/lib/i18n";
+import {
+  NATIVE_FULLSCREEN_EXIT_EVENT,
+  hasNativeFullscreen,
+  markDocumentVideoFullscreen,
+  setNativeFullscreen,
+} from "@/lib/nativeFullscreen";
 
 interface VideoPlayerProps {
   lesson: Lesson | undefined;
@@ -166,7 +172,13 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const [seekPreviewX, setSeekPreviewX] = useState(0);
   const [hasEnded, setHasEnded] = useState(false);
   const [buffered, setBuffered] = useState(0);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  // DOM fullscreen (desktop/navegador) e tela cheia nativa (Android) são
+  // rastreadas separadamente; o player está em tela cheia se qualquer uma estiver ativa.
+  const [domFullscreen, setDomFullscreen] = useState(false);
+  const [nativeFullscreen, setNativeFullscreenState] = useState(false);
+  const isFullscreen = domFullscreen || nativeFullscreen;
+  const nativeFullscreenRef = useRef(false);
+  nativeFullscreenRef.current = nativeFullscreen;
   const [videoError, setVideoError] = useState<string | null>(null);
   const [diagCopied, setDiagCopied] = useState(false);
   const [subStyle, setSubStyle] = useState<SubtitleStyle>(loadSubStyle);
@@ -445,6 +457,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           if (document.fullscreenElement) {
             e.preventDefault();
             document.exitFullscreen();
+          } else if (nativeFullscreenRef.current) {
+            e.preventDefault();
+            setNativeFullscreenState(false);
           }
           break;
         case " ":
@@ -603,30 +618,92 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     [subtitles],
   );
 
-  // Fullscreen via DOM Fullscreen API (enabled by macos-private-api on macOS)
+  // Tela cheia:
+  //  - Android: a ponte nativa (MainActivity.kt) gira para paisagem e esconde as
+  //    barras do sistema; o container vira um overlay fixo cobrindo a tela toda.
+  //    `requestFullscreen()` não é usado porque o WebView do wry o encerra na hora.
+  //  - Desktop/navegador: Fullscreen API do DOM (macos-private-api no macOS).
+  const useNativeFullscreen = hasNativeFullscreen();
+
   const toggleFullscreen = useCallback(() => {
-    if (document.fullscreenElement) {
-      document.exitFullscreen();
-    } else {
-      containerRef.current?.requestFullscreen();
+    if (useNativeFullscreen) {
+      setNativeFullscreenState((prev) => !prev);
+      return;
     }
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else {
+      containerRef.current?.requestFullscreen().catch((err) => {
+        console.warn("[fullscreen] requestFullscreen failed", err);
+      });
+    }
+  }, [useNativeFullscreen]);
+
+  // Aplica/remove a tela cheia nativa e marca o documento (esconde a UI do app)
+  useEffect(() => {
+    if (!useNativeFullscreen) return;
+    setNativeFullscreen(nativeFullscreen);
+    markDocumentVideoFullscreen(nativeFullscreen);
+    if (nativeFullscreen) resetHideTimer();
+  }, [nativeFullscreen, useNativeFullscreen, resetHideTimer]);
+
+  // Garante que o app nunca fique preso em paisagem/imersivo ao sair da página
+  useEffect(() => {
+    if (!useNativeFullscreen) return;
+    return () => {
+      if (nativeFullscreenRef.current) {
+        setNativeFullscreen(false);
+        markDocumentVideoFullscreen(false);
+      }
+    };
+  }, [useNativeFullscreen]);
+
+  // O botão "voltar" do Android encerra a tela cheia pelo lado nativo
+  useEffect(() => {
+    const onNativeExit = () => setNativeFullscreenState(false);
+    window.addEventListener(NATIVE_FULLSCREEN_EXIT_EVENT, onNativeExit);
+    return () => window.removeEventListener(NATIVE_FULLSCREEN_EXIT_EVENT, onNativeExit);
   }, []);
 
-  // Sync isFullscreen state with DOM fullscreen changes
+  // Sem vídeo (erro / sem aula) o container de tela cheia não é renderizado:
+  // sai da tela cheia nativa para não deixar o app preso em paisagem sem UI.
+  useEffect(() => {
+    if (!videoSrc && nativeFullscreenRef.current) setNativeFullscreenState(false);
+  }, [videoSrc]);
+
+  // Android: girar o celular para paisagem com o vídeo tocando entra em tela cheia
+  useEffect(() => {
+    if (!useNativeFullscreen || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(orientation: landscape)");
+    const onChange = (e: MediaQueryListEvent) => {
+      const v = videoRef.current;
+      if (e.matches && v && !v.paused && !nativeFullscreenRef.current) {
+        setNativeFullscreenState(true);
+      }
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, [useNativeFullscreen]);
+
+  // Sync DOM fullscreen state (desktop/navegador)
   useEffect(() => {
     const handleChange = () => {
-      const isFull = !!document.fullscreenElement;
-      setIsFullscreen(isFull);
+      // Só conta como tela cheia do player se o elemento em tela cheia for o
+      // próprio container (o botão de tela cheia do AppShell usa o <html>).
+      const isFull =
+        !!document.fullscreenElement && document.fullscreenElement === containerRef.current;
+      setDomFullscreen(isFull);
+      markDocumentVideoFullscreen(isFull);
 
-      // Lock orientation to landscape on mobile when entering fullscreen
+      // Navegadores móveis (PWA) aceitam lock de orientação em tela cheia
       try {
         if (isFull && window.screen?.orientation?.lock) {
           window.screen.orientation.lock("landscape").catch(() => {});
         } else if (!isFull && window.screen?.orientation?.unlock) {
           window.screen.orientation.unlock();
         }
-      } catch (e) {
-        // Ignore errors if API is unsupported
+      } catch {
+        // API não suportada
       }
     };
     document.addEventListener("fullscreenchange", handleChange);
@@ -653,7 +730,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       videoRef.current.currentTime + skipSeconds,
     );
     resetHideTimer();
-  }, [resetHideTimer]);
+  }, [resetHideTimer, skipSeconds]);
 
   const skipBackward = useCallback(() => {
     if (!videoRef.current) return;
@@ -662,7 +739,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       videoRef.current.currentTime - skipSeconds,
     );
     resetHideTimer();
-  }, [resetHideTimer]);
+  }, [resetHideTimer, skipSeconds]);
 
   const handleReplay = useCallback(() => {
     if (!videoRef.current) return;
@@ -835,7 +912,11 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       ref={containerRef}
       className={cn(
         "group/player relative bg-black",
-        isFullscreen ? "h-screen w-screen" : "overflow-hidden rounded-xl border border-border"
+        nativeFullscreen
+          ? "fixed inset-0 z-[10000] h-[100dvh] w-screen overflow-hidden"
+          : isFullscreen
+            ? "h-screen w-screen"
+            : "overflow-hidden rounded-xl border border-border"
       )}
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}

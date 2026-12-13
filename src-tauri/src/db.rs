@@ -593,15 +593,20 @@ pub fn toggle_lesson_completed(conn: &Connection, lesson_id: i64) -> SqlResult<b
 }
 
 pub fn set_last_watched(conn: &Connection, course_id: i64, lesson_id: i64) -> SqlResult<()> {
-    // Clear all is_last_watched for this course
+    // Clear is_last_watched only on the lessons that actually had it set.
+    // Antes isso atualizava o updated_at de TODAS as aulas do curso, e no
+    // Smart Merge essas aulas "venciam" e sobrescreviam o progresso (concluída /
+    // posição) mais recente de outro dispositivo.
     conn.execute(
-        "UPDATE lessons SET is_last_watched = 0, updated_at = ?2 WHERE section_id IN (SELECT id FROM sections WHERE course_id = ?1)",
-        params![course_id, chrono_now()],
+        "UPDATE lessons SET is_last_watched = 0, updated_at = ?2
+         WHERE section_id IN (SELECT id FROM sections WHERE course_id = ?1)
+           AND is_last_watched = 1 AND id != ?3",
+        params![course_id, chrono_now(), lesson_id],
     )?;
 
     // Set the new one
     conn.execute(
-        "UPDATE lessons SET is_last_watched = 1, updated_at = ?2 WHERE id = ?1",
+        "UPDATE lessons SET is_last_watched = 1, updated_at = ?2 WHERE id = ?1 AND is_last_watched = 0",
         params![lesson_id, chrono_now()],
     )?;
 
