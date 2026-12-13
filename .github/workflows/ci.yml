@@ -78,8 +78,13 @@ jobs:
           distribution: 'zulu'
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configurar Android SDK/NDK (pré-instalados no runner)
+        # android-actions/setup-android@v3 passou a falhar nos runners atuais
+        # (Node 24 forçado). O ubuntu-latest já traz SDK e NDK instalados.
+        run: |
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          echo "SDK: $ANDROID_SDK_ROOT | NDK: $ANDROID_NDK_LATEST_HOME"
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
