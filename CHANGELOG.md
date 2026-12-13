@@ -6,6 +6,13 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ---
 
+## [1.11.4] - 2026-12-13
+
+### Corrigido
+- **Login com o Google no Android**: o servidor local de retorno (porta 3456) agora sobe antes de abrir o navegador (antes o app ia para segundo plano e o servidor podia nunca iniciar). Ele também aceita várias conexões, ignorando as pré-conexões e o `/favicon.ico` do Chrome, que antes "consumiam" a única conexão aceita. Uma nova tentativa encerra a anterior (fim do "Porta 3456 ocupada"), e recusar o acesso mostra uma mensagem clara.
+
+---
+
 ## [1.11.3] - 2026-12-13
 
 ### Corrigido
