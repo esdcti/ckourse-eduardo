@@ -6,6 +6,13 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ---
 
+## [1.11.5] - 2026-12-13
+
+### Corrigido
+- **Login com o Google no Android ("Falha de rede ao validar o login")**: a troca do código pelo token acontecia com o app em segundo plano (navegador na frente), quando o Android pode bloquear a rede do app. Agora o navegador recebe a confirmação na hora e a troca é feita com novas tentativas por até 3 minutos, concluindo assim que o usuário volta ao aplicativo. Falhas ficam registradas no log de diagnóstico.
+
+---
+
 ## [1.11.4] - 2026-12-13
 
 ### Corrigido

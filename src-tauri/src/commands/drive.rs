@@ -43,7 +43,7 @@ pub async fn get_google_drive_auth_url(state: tauri::State<'_, DbState>) -> Resu
 /// (que estaria segurando a porta 3456), evitando "Porta 3456 ocupada".
 static OAUTH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-const OAUTH_SUCCESS_HTML: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><style>body{font-family:sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#09090b;color:#fafafa;text-align:center;}</style></head><body><div><h1 style='color:#3b82f6;'>✅ Conectado com sucesso!</h1><p>O Ckourse já está vinculado ao seu Google Drive.</p><p style='color:#71717a;'>Pode fechar esta janela e voltar para o aplicativo.</p><script>setTimeout(()=>window.close(), 2000);</script></div></body></html>";
+const OAUTH_SUCCESS_HTML: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><style>body{font-family:sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#09090b;color:#fafafa;text-align:center;}</style></head><body><div><h1 style='color:#3b82f6;'>✅ Autorização recebida!</h1><p>Volte ao Ckourse para concluir a conexão com o Google Drive.</p><p style='color:#71717a;'>Pode fechar esta janela.</p><script>setTimeout(()=>window.close(), 2000);</script></div></body></html>";
 
 fn oauth_error_html(msg: &str) -> String {
     format!(
@@ -142,7 +142,18 @@ pub async fn start_google_drive_oauth_server(
             }
         };
 
-        let client = Client::new();
+        // Responde ao navegador JÁ: no Android, neste momento o app está em segundo
+        // plano (o navegador está na frente) e o sistema pode bloquear a rede do app
+        // (economia de dados/bateria). A troca do código pelo token é feita abaixo
+        // com novas tentativas, e conclui quando o usuário volta ao aplicativo.
+        let _ = stream.write_all(OAUTH_SUCCESS_HTML.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        drop(stream);
+
+        let client = Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         let params = [
             ("client_id", client_id.as_str()),
             ("client_secret", client_secret.as_str()),
@@ -151,11 +162,20 @@ pub async fn start_google_drive_oauth_server(
             ("redirect_uri", REDIRECT_URI),
         ];
 
-        let res = match client.post("https://oauth2.googleapis.com/token").form(&params).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = stream.write_all(oauth_error_html("Falha de rede ao validar o login.").as_bytes()).await;
-                return Err(format!("Erro de rede ao obter token: {}", e));
+        // O código de autorização vale ~10 min; tenta por até 3 min
+        let exchange_deadline = Instant::now() + Duration::from_secs(180);
+        let mut attempt: u32 = 0;
+        let res = loop {
+            attempt += 1;
+            match client.post("https://oauth2.googleapis.com/token").form(&params).send().await {
+                Ok(r) => break r,
+                Err(e) => {
+                    crate::debug_log::log(format!("[oauth] tentativa {} de obter token falhou: {}", attempt, e));
+                    if Instant::now() >= exchange_deadline {
+                        return Err(format!("Erro de rede ao obter token: {}", e));
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
         };
 
@@ -170,11 +190,10 @@ pub async fn start_google_drive_oauth_server(
                 }
             }
 
-            let _ = stream.write_all(OAUTH_SUCCESS_HTML.as_bytes()).await;
             return Ok("Autenticado com sucesso".to_string());
         } else {
             let err_text = res.text().await.unwrap_or_default();
-            let _ = stream.write_all(oauth_error_html("O Google recusou o código de autorização.").as_bytes()).await;
+            crate::debug_log::log(format!("[oauth] Google recusou o código: {}", err_text));
             return Err(format!("Erro da API do Google: {}", err_text));
         }
     }
