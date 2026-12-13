@@ -6,6 +6,21 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ---
 
+## [1.11.3] - 2026-12-13
+
+### Corrigido
+- **Backup podia subir banco corrompido**: o upload lia o arquivo `.db` direto do disco após o checkpoint (uma escrita/auto-checkpoint no meio podia gerar um arquivo inconsistente). Agora usa um snapshot consistente via `VACUUM INTO`, inclusive no backup de segurança antes do merge.
+- **Banco baixado da nuvem é validado** com `PRAGMA quick_check` antes de ser anexado/mesclado.
+- **Backup e restauração nunca rodam em paralelo** no backend (lock global), mesmo disparados por caminhos diferentes (inicialização, debounce, fechamento, botões manuais).
+
+### Adicionado
+- **CI de validação de branches** (`.github/workflows/ci.yml`): todo push em branch de trabalho e PR roda build do frontend (tsc + vite), `cargo check` e o build do APK Android (artifact), antes de chegar na `main`.
+
+### Alterado
+- Removido do repositório um APK antigo gerado localmente (`Ckourse-Mobile-Galaxy.apk`). O APK oficial é sempre o anexado na release do GitHub. `*.apk`/`*.aab` no `.gitignore`.
+
+---
+
 ## [1.11.2] - 2026-12-13
 
 ### Corrigido

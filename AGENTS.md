@@ -19,6 +19,10 @@ Este documento define as regras e convenções que agentes de IA devem seguir ao
 
 ## Fluxo de Release Automático (GitHub Actions)
 
+- **Nunca gere o APK/instalador na máquina local para entrega.** Todo build oficial é feito no GitHub Actions.
+- **Validação de branches** (`.github/workflows/ci.yml`): todo push em branch que não seja a `main` (e PRs para a `main`) roda `npm run build` (tsc + vite), `cargo check` e o build do APK Android de debug (artifact da execução). Valide a branch aqui antes de levar para a `main`.
+- O build Android usa o SDK/NDK pré-instalados no `ubuntu-latest` (`NDK_HOME=$ANDROID_NDK_LATEST_HOME`). O `android-actions/setup-android@v3` quebrou nos runners atuais; o fallback para o SDK pré-instalado é obrigatório.
+
 - **O repositório já possui GitHub Actions configurado para release automático.**
 - **Cada push na `main` com mudança na versão gera uma nova release.** O workflow lê a versão do `package.json`, cria a tag e faz o build do instalador.
 - **Para atualizar o app e entregar a correção/feature:** Você só precisa bumpar a versão nos 3 arquivos citados acima e fazer o push.
@@ -79,6 +83,9 @@ Este documento define as regras e convenções que agentes de IA devem seguir ao
 - **Proxy GDrive (`gdrive://`)**: Sempre que o app precisar reproduzir vídeos da nuvem, NÃO injete a URL externa diretamente no frontend (para evitar bloqueio anti-bot com muitas requisições Range). Use o protocolo `gdrive://`, que faz o backend Rust (`gdrive_protocol.rs`) atuar como proxy utilizando `reqwest`.
 - **OAuth offline**: O app processa callbacks localmente em `127.0.0.1:3456`. Não modifique esse comportamento sem repensar o fluxo de PWA/Mobile.
 - **Sincronismo Nuvem (Smart Merge)**: O app realiza um sincronismo automático com o Google Drive de forma offline-first. Em vez de sobrescrever o banco local de forma destrutiva, ele usa `ATTACH DATABASE` no Rust para amarrar o banco remoto baixado com o local. Atualiza registros antigos localmente usando `UPDATE ... FROM remote WHERE remote.updated_at > local.updated_at`. Anotações e favoritos usam `INSERT OR IGNORE`. O envio é automático via debounce de 15s no React e interceptação de fechamento de janela (`onCloseRequested`), garantindo zero perda de dados entre dispositivos.
+  - O upload usa um snapshot consistente (`snapshot_database` → `VACUUM INTO`). Nunca leia o `.db` direto do disco para enviar.
+  - O banco baixado passa por `PRAGMA quick_check` antes do `ATTACH`.
+  - `backup_database_to_drive` e `restore_database_from_drive` adquirem `sync_lock()`: não chame um comando a partir do outro no Rust (deadlock).
 ---
 
 ## Estrutura de Pastas Importante

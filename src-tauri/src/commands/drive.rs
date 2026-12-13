@@ -432,23 +432,67 @@ pub async fn check_drive_sync_status(
     })
 }
 
+/// Serializa backup/restore: o sincronismo da inicialização, o debounce do
+/// frontend, o flush ao fechar e os botões manuais nunca rodam ao mesmo tempo.
+fn sync_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Gera uma cópia consistente e autocontida do banco com `VACUUM INTO`.
+/// Ler o .db direto do disco (mesmo após checkpoint) pode pegar o arquivo no
+/// meio de uma escrita/auto-checkpoint e subir um banco corrompido.
+fn snapshot_database(state: &tauri::State<'_, DbState>, dest: &std::path::Path) -> Result<(), String> {
+    remove_sqlite_files(dest);
+    let dest_str = dest.to_str().ok_or("Caminho inválido para o snapshot do banco")?;
+    {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("VACUUM INTO ?1", rusqlite::params![dest_str])
+            .map_err(|e| format!("Erro ao gerar snapshot do banco: {}", e))?;
+    }
+    // Garante que o arquivo não dependa de um -wal separado.
+    let snap = rusqlite::Connection::open(dest).map_err(|e| format!("Erro ao abrir snapshot: {}", e))?;
+    snap.execute_batch("PRAGMA journal_mode = DELETE;")
+        .map_err(|e| format!("Erro ao preparar snapshot: {}", e))?;
+    Ok(())
+}
+
+fn remove_sqlite_files(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(p));
+    }
+}
+
+/// Confere a integridade do banco baixado antes de anexar/mesclar.
+fn validate_downloaded_db(path: &std::path::Path) -> Result<(), String> {
+    let c = rusqlite::Connection::open(path).map_err(|e| format!("Banco da nuvem ilegível: {}", e))?;
+    let check: String = c
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| format!("Banco da nuvem ilegível: {}", e))?;
+    if check != "ok" {
+        return Err(format!("Banco da nuvem corrompido ({}). Merge cancelado.", check));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn backup_database_to_drive(
     portable_state: tauri::State<'_, crate::portable::PortableState>,
     state: tauri::State<'_, DbState>,
 ) -> Result<String, String> {
+    let _sync_guard = sync_lock().lock().await;
     let mut token = get_valid_token(&state).await?;
     let client = Client::new();
 
-    let db_path = portable_state.data_dir.join("ckourse.db");
-
-    // Force WAL checkpoint so all data is written to the .db file
-    {
-        let _conn = state.conn.lock().map_err(|e| e.to_string())?;
-        _conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(|e| format!("Erro ao sincronizar banco: {}", e))?;
-    }
-
-    let file_bytes = tokio::fs::read(&db_path).await.map_err(|e| format!("Erro ao ler banco local: {}", e))?;
+    // Snapshot consistente do banco local (VACUUM INTO)
+    let snapshot_path = portable_state.data_dir.join("ckourse_upload.db");
+    snapshot_database(&state, &snapshot_path)?;
+    let file_bytes = tokio::fs::read(&snapshot_path).await;
+    remove_sqlite_files(&snapshot_path);
+    let file_bytes = file_bytes.map_err(|e| format!("Erro ao ler snapshot do banco: {}", e))?;
 
     let search_url = "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name='ckourse.db'";
     let mut search_res = client.get(search_url)
@@ -520,6 +564,7 @@ pub async fn restore_database_from_drive(
     portable_state: tauri::State<'_, crate::portable::PortableState>,
     state: tauri::State<'_, DbState>,
 ) -> Result<String, String> {
+    let _sync_guard = sync_lock().lock().await;
     let mut token = get_valid_token(&state).await?;
     let client = Client::new();
 
@@ -563,19 +608,25 @@ pub async fn restore_database_from_drive(
 
     let bytes = download_res.bytes().await.map_err(|e| e.to_string())?;
 
-    let db_path = portable_state.data_dir.join("ckourse.db");
-
-    // SAFETY BACKUP: Ensure WAL is flushed and make a copy of the current database before overwriting it
-    {
-        if let Ok(mut _conn) = state.conn.lock() {
-            let _ = _conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        }
+    if bytes.is_empty() {
+        return Err("Backup da nuvem está vazio.".to_string());
     }
+
+    // SAFETY BACKUP: snapshot consistente do banco atual antes de mesclar
     let safety_backup_path = portable_state.data_dir.join("ckourse_safety_backup.db");
-    let _ = std::fs::copy(&db_path, &safety_backup_path);
+    if let Err(e) = snapshot_database(&state, &safety_backup_path) {
+        crate::debug_log::log(format!("[sync] falha no backup de segurança: {}", e));
+    }
 
     let temp_db_path = portable_state.data_dir.join("ckourse_restored.db");
+    remove_sqlite_files(&temp_db_path);
     std::fs::write(&temp_db_path, bytes).map_err(|e| format!("Erro ao salvar banco baixado: {}", e))?;
+
+    // Valida a integridade antes de anexar
+    if let Err(e) = validate_downloaded_db(&temp_db_path) {
+        remove_sqlite_files(&temp_db_path);
+        return Err(e);
+    }
 
     {
         let _conn = state.conn.lock().map_err(|e| e.to_string())?;
