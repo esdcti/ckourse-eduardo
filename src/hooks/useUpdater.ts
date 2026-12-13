@@ -157,12 +157,16 @@ export function useUpdater(): UpdaterApi {
 
 export function useStartupUpdateCheck(api: UpdaterApi) {
   const ranRef = useRef(false);
+  // `api` muda a cada render do App; guardar em ref evita que o timer seja
+  // cancelado pelo re-render e nunca mais reagendado.
+  const checkRef = useRef(api.check);
+  checkRef.current = api.check;
   useEffect(() => {
-    if (ranRef.current) return;
-    ranRef.current = true;
     const timer = setTimeout(() => {
-      api.check({ silent: true }).catch(() => {});
+      if (ranRef.current) return;
+      ranRef.current = true;
+      checkRef.current({ silent: true }).catch(() => {});
     }, 1500);
     return () => clearTimeout(timer);
-  }, [api]);
+  }, []);
 }

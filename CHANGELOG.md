@@ -6,6 +6,28 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.
 
 ---
 
+## [1.11.1] - 2026-12-13
+
+### Corrigido
+- **Tela cheia no Android (APK)**: o vídeo agora gira automaticamente para paisagem ao entrar em tela cheia e as barras do sistema (relógio, notificações, navegação) ficam ocultas (modo imersivo). O botão "voltar" sai da tela cheia em vez de sair da aula. Implementado com ponte nativa no `MainActivity.kt`, já que o WebView não oferece tela cheia real.
+- **Perda de progresso entre dispositivos**:
+  - Abrir uma aula renovava o `updated_at` de *todas* as aulas do curso, fazendo o merge sobrescrever o progresso feito no outro dispositivo com o estado antigo.
+  - O upload automático sobrescrevia o banco no Drive sem mesclar antes; agora toda sincronização faz download + merge + upload, serializada.
+  - A conclusão automática no fim do vídeo podia *desmarcar* uma aula já concluída em outro dispositivo (usava toggle com estado desatualizado).
+  - Pendências de sincronização agora são enviadas ao fechar a janela (desktop) e ao mandar o app para segundo plano (Android).
+  - Posição do vídeo salva periodicamente durante a reprodução (o Android pode encerrar o app sem aviso).
+  - Merge em transação única, tolerante a backups antigos sem algumas tabelas, sem copiar caminhos locais de pasta entre Windows/Android e sem descartar anotações com ID colidido.
+  - Telas recarregam após a sincronização trazer dados de outro dispositivo.
+  - Edição/remoção/reset de curso e tags também disparam sincronização.
+- **Player**: posição salva, velocidade do curso e volume não eram aplicados ao abrir o curso; atalhos de teclado usavam callbacks antigos (ex.: "N" ficava preso na mesma aula); atalhos `Shift+,`/`Shift+.` de velocidade não funcionavam; botões de avançar/voltar ignoravam mudança do tempo de pulo; volume padrão 0 virava 100%.
+- "Resetar progresso" agora zera também a posição salva das aulas.
+- Exportar/importar banco usa a API de backup do SQLite (antes podia perder dados do WAL ou corromper o banco).
+- Proxy de vídeo do Android responde com status HTTP real em erros e valida o ID do arquivo.
+- Verificação automática de atualização na inicialização não era executada.
+- Extração de legendas embutidas não trava mais a interface.
+
+---
+
 ## [1.11.0] - 2026-07-12
 
 ### Adicionado

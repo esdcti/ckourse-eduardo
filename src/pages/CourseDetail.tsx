@@ -41,6 +41,8 @@ import {
   getLessonSubtitles,
   setLastWatched,
   toggleLessonCompleted,
+  setLessonCompleted,
+  DATA_SYNCED_EVENT,
   saveLessonPosition,
   updateLessonDuration,
   updateCourse,
@@ -135,6 +137,16 @@ export function CourseDetail({ className }: CourseDetailProps) {
     }
     reload();
   }, [isVisible, reload]);
+
+  // Recarrega quando a sincronização com a nuvem trouxe dados de outro dispositivo
+  // (evita que a tela mostre estado antigo e, por exemplo, desmarque uma aula).
+  useEffect(() => {
+    const onSynced = () => {
+      reload();
+    };
+    window.addEventListener(DATA_SYNCED_EVENT, onSynced);
+    return () => window.removeEventListener(DATA_SYNCED_EVENT, onSynced);
+  }, [reload]);
 
   if (loading) {
     return (
@@ -304,6 +316,31 @@ function CourseDetailInner({
     };
   }, [activeLesson?.id]);
 
+  // Salvamento periódico durante a reprodução: no Android o sistema pode matar o
+  // app em segundo plano sem disparar pause/unmount.
+  const lastPeriodicSaveRef = useRef(0);
+  useEffect(() => {
+    if (!activeLesson) return;
+    const now = Date.now();
+    if (videoTimeRef.current > 0 && now - lastPeriodicSaveRef.current >= 15_000) {
+      if (lastPeriodicSaveRef.current !== 0) {
+        saveLessonPosition(activeLesson.id, videoTimeRef.current).catch(() => {});
+      }
+      lastPeriodicSaveRef.current = now;
+    }
+  }, [videoTime, activeLesson?.id]);
+
+  // App indo para segundo plano / janela fechando: salva a posição atual já
+  useEffect(() => {
+    const onBackground = () => {
+      if (activeLesson && videoTimeRef.current > 0) {
+        saveLessonPosition(activeLesson.id, videoTimeRef.current).catch(() => {});
+      }
+    };
+    window.addEventListener("ckourse:before-background", onBackground);
+    return () => window.removeEventListener("ckourse:before-background", onBackground);
+  }, [activeLesson?.id]);
+
   // Pause video when navigating away (keep-alive hides the page but keeps it mounted)
   useEffect(() => {
     if (!isVisible) {
@@ -448,7 +485,9 @@ function CourseDetailInner({
     if (!activeLesson) return;
     if (!activeLesson.completed) {
       try {
-        await toggleLessonCompleted(activeLesson.id);
+        // Idempotente: nunca desmarca uma aula já concluída (ex.: estado da tela
+        // desatualizado após sync com outro dispositivo).
+        await setLessonCompleted(activeLesson.id, true);
         await onDataChange();
       } catch (err) {
         // Background auto-complete; no toast since it wasn't user-initiated.
@@ -671,7 +710,9 @@ function CourseDetailInner({
           className="flex flex-1 flex-col gap-4"
           style={{
             opacity: mounted ? 1 : 0,
-            transform: mounted ? "translateY(0)" : "translateY(12px)",
+            // "none" (e não translateY(0)) para não criar containing block:
+            // o player usa position: fixed na tela cheia do Android.
+            transform: mounted ? "none" : "translateY(12px)",
             transition: `opacity 600ms ${EASE_OUT} 80ms, transform 600ms ${EASE_OUT} 80ms`,
           }}
         >

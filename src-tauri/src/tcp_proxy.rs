@@ -43,8 +43,40 @@ pub fn get_proxy_port() -> u16 {
 }
 
 async fn handle_connection(mut stream: TcpStream, client: Client, app: tauri::AppHandle) -> Result<(), String> {
+    let mut headers_sent = false;
+    let result = serve(&mut stream, client, app, &mut headers_sent).await;
+    if let Err((status, msg)) = &result {
+        // Responde com um status HTTP real em vez de fechar o socket em silêncio:
+        // o <video> recebe um erro claro e o diagnóstico mostra o código.
+        if !headers_sent {
+            let reason = match *status {
+                400 => "Bad Request",
+                401 => "Unauthorized",
+                403 => "Forbidden",
+                404 => "Not Found",
+                416 => "Range Not Satisfiable",
+                _ => "Bad Gateway",
+            };
+            let resp = format!(
+                "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                status, reason
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+        return Err(msg.clone());
+    }
+    Ok(())
+}
+
+async fn serve(
+    stream: &mut TcpStream,
+    client: Client,
+    app: tauri::AppHandle,
+    headers_sent: &mut bool,
+) -> Result<(), (u16, String)> {
+    let bad_gateway = |e: String| (502u16, e);
     let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
+    let n = stream.read(&mut buf).await.map_err(|e| bad_gateway(e.to_string()))?;
     if n == 0 { return Ok(()); }
     
     let request_str = String::from_utf8_lossy(&buf[..n]);
@@ -58,11 +90,14 @@ async fn handle_connection(mut stream: TcpStream, client: Client, app: tauri::Ap
     let file_id = if let Some(idx) = url_part.find("id=") {
         url_part[idx+3..].split('&').next().unwrap_or("")
     } else {
-        return Err("No id parameter found in URL".into());
+        return Err((400, "No id parameter found in URL".into()));
     };
 
-    if file_id.is_empty() {
-        return Err("Empty file id".into());
+    // IDs do Drive só têm letras, números, "-" e "_" (evita injeção na URL da API)
+    if file_id.is_empty()
+        || !file_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err((400, "Invalid file id".into()));
     }
 
     let mut range_header = None;
@@ -75,7 +110,7 @@ async fn handle_connection(mut stream: TcpStream, client: Client, app: tauri::Ap
     }
 
     let state = app.state::<DbState>();
-    let mut token = get_valid_token(&state).await?;
+    let mut token = get_valid_token(&state).await.map_err(|e| (401u16, e))?;
     
     let url = format!("https://www.googleapis.com/drive/v3/files/{}?alt=media", file_id);
     
@@ -86,24 +121,25 @@ async fn handle_connection(mut stream: TcpStream, client: Client, app: tauri::Ap
         req = req.header(reqwest::header::RANGE, r);
     }
     
-    let mut resp = req.send().await.map_err(|e| e.to_string())?;
+    let mut resp = req.send().await.map_err(|e| bad_gateway(e.to_string()))?;
     
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         // Just call get_valid_token again (or it might have been force_refresh_token in original logic, but wait)
         // If we want to force refresh:
-        token = crate::commands::drive::force_refresh_token(&state).await?;
+        token = crate::commands::drive::force_refresh_token(&state).await.map_err(|e| (401u16, e))?;
         
         let mut req = client.get(&url)
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", token));
         if let Some(r) = &range_header {
             req = req.header(reqwest::header::RANGE, r);
         }
-        resp = req.send().await.map_err(|e| e.to_string())?;
+        resp = req.send().await.map_err(|e| bad_gateway(e.to_string()))?;
     }
     
     if !resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        let code = resp.status().as_u16();
         let err_text = resp.text().await.unwrap_or_default();
-        return Err(format!("Drive API Error: {}", err_text));
+        return Err((code, format!("Drive API Error ({}): {}", code, err_text)));
     }
     
     let status_line = if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
@@ -130,13 +166,15 @@ async fn handle_connection(mut stream: TcpStream, client: Client, app: tauri::Ap
         res_headers.push_str(&format!("Content-Range: {}\r\n", cr.to_str().unwrap_or("")));
     }
     
+    res_headers.push_str("Connection: close\r\n");
     res_headers.push_str("\r\n");
-    
+
+    *headers_sent = true;
     if let Err(e) = stream.write_all(res_headers.as_bytes()).await {
-        return Err(format!("Failed to write headers: {}", e));
+        return Err((502, format!("Failed to write headers: {}", e)));
     }
     
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Chunk error: {}", e))? {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| (502u16, format!("Chunk error: {}", e)))? {
         if let Err(_) = stream.write_all(&chunk).await {
             break; // ExoPlayer disconnected (e.g. video seek or stop)
         }

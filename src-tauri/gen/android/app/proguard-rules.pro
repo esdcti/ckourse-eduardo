@@ -19,3 +19,9 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Ponte JS -> nativo usada pelo player para tela cheia imersiva e rotação
+-keepclassmembers class com.ckourse.app.MainActivity$FullscreenBridge {
+   @android.webkit.JavascriptInterface <methods>;
+}
+-keepattributes JavascriptInterface

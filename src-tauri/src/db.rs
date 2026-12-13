@@ -592,20 +592,49 @@ pub fn toggle_lesson_completed(conn: &Connection, lesson_id: i64) -> SqlResult<b
     Ok(new_val != 0)
 }
 
+/// Define explicitamente (idempotente) o estado de conclusão de uma aula.
+/// Usado pela conclusão automática ao fim do vídeo: diferente do toggle, nunca
+/// desmarca uma aula que já foi concluída (ex.: em outro dispositivo via sync).
+pub fn set_lesson_completed(conn: &Connection, lesson_id: i64, completed: bool) -> SqlResult<()> {
+    let now = chrono_now();
+    let new_val: i32 = if completed { 1 } else { 0 };
+    let changed = conn.execute(
+        "UPDATE lessons SET completed = ?1, updated_at = ?3 WHERE id = ?2 AND completed != ?1",
+        params![new_val, lesson_id, now],
+    )?;
+
+    if changed > 0 {
+        conn.execute(
+            "UPDATE courses SET updated_at = ?1 WHERE id = (
+                SELECT s.course_id FROM sections s JOIN lessons l ON l.section_id = s.id WHERE l.id = ?2
+            )",
+            params![now, lesson_id],
+        )?;
+        record_activity(conn);
+    }
+
+    Ok(())
+}
+
 pub fn set_last_watched(conn: &Connection, course_id: i64, lesson_id: i64) -> SqlResult<()> {
-    // Clear all is_last_watched for this course
+    let now = chrono_now();
+
+    // Limpa a flag das outras aulas SEM mexer em updated_at. Antes, todas as aulas
+    // do curso tinham updated_at renovado, e o smart merge (linha mais nova vence)
+    // sobrescrevia o progresso feito em outro dispositivo com o estado antigo.
     conn.execute(
-        "UPDATE lessons SET is_last_watched = 0, updated_at = ?2 WHERE section_id IN (SELECT id FROM sections WHERE course_id = ?1)",
-        params![course_id, chrono_now()],
+        "UPDATE lessons SET is_last_watched = 0
+         WHERE is_last_watched = 1 AND id != ?2
+           AND section_id IN (SELECT id FROM sections WHERE course_id = ?1)",
+        params![course_id, lesson_id],
     )?;
 
     // Set the new one
     conn.execute(
-        "UPDATE lessons SET is_last_watched = 1, updated_at = ?2 WHERE id = ?1",
-        params![lesson_id, chrono_now()],
+        "UPDATE lessons SET is_last_watched = 1, updated_at = ?2 WHERE id = ?1 AND is_last_watched = 0",
+        params![lesson_id, now],
     )?;
 
-    let now = chrono_now();
     conn.execute(
         "UPDATE courses SET last_watched = ?1, updated_at = ?1 WHERE id = ?2",
         params![now, course_id],
@@ -634,7 +663,7 @@ pub fn update_course(
 
 pub fn reset_course_progress(conn: &Connection, course_id: i64) -> SqlResult<()> {
     conn.execute(
-        "UPDATE lessons SET completed = 0, is_last_watched = 0, updated_at = ?2
+        "UPDATE lessons SET completed = 0, is_last_watched = 0, last_position = 0, updated_at = ?2
          WHERE section_id IN (SELECT id FROM sections WHERE course_id = ?1)",
         params![course_id, chrono_now()],
     )?;
@@ -745,7 +774,7 @@ pub fn delete_note(conn: &Connection, note_id: i64) -> SqlResult<()> {
 
 pub fn save_lesson_position(conn: &Connection, lesson_id: i64, position: f64) -> SqlResult<()> {
     conn.execute(
-        "UPDATE lessons SET last_position = ?1, updated_at = ?3 WHERE id = ?2",
+        "UPDATE lessons SET last_position = ?1, updated_at = ?3 WHERE id = ?2 AND abs(COALESCE(last_position, 0) - ?1) >= 0.5",
         params![position, lesson_id, chrono_now()],
     )?;
     Ok(())
@@ -753,8 +782,10 @@ pub fn save_lesson_position(conn: &Connection, lesson_id: i64, position: f64) ->
 
 pub fn update_lesson_duration(conn: &Connection, lesson_id: i64, duration: i64) -> SqlResult<()> {
     conn.execute(
-        "UPDATE lessons SET duration = ?1, updated_at = ?3 WHERE id = ?2 AND duration != ?1",
-        params![duration, lesson_id, chrono_now()],
+        // Duração é derivada do arquivo: não renova updated_at para não "vencer"
+        // o merge contra progresso real feito em outro dispositivo.
+        "UPDATE lessons SET duration = ?1 WHERE id = ?2 AND duration != ?1",
+        params![duration, lesson_id],
     )?;
     Ok(())
 }

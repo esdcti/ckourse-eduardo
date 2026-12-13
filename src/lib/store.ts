@@ -30,19 +30,77 @@ function notifySync(state: boolean) {
   syncListeners.forEach(l => l(state));
 }
 
+/** Disparado (window) depois que dados remotos foram mesclados no banco local. */
+export const DATA_SYNCED_EVENT = "ckourse:data-synced";
+
+let syncInFlight: Promise<void> | null = null;
+let syncQueued = false;
+
+async function runSyncOnce(): Promise<void> {
+  // 1. Baixa e mescla o estado remoto ANTES de enviar. Sem isso, o upload
+  //    sobrescrevia no Drive o progresso feito em outro dispositivo.
+  let merged = false;
+  try {
+    await invoke("restore_database_from_drive");
+    merged = true;
+  } catch (e) {
+    const msg = String(e);
+    // Primeiro backup ainda não existe: segue para criar. Qualquer outro erro
+    // (offline, sem login, token inválido) aborta para não sobrescrever o remoto.
+    if (!msg.includes("Nenhum backup encontrado")) throw e;
+  }
+  if (merged) window.dispatchEvent(new Event(DATA_SYNCED_EVENT));
+
+  // 2. Envia o estado mesclado
+  await invoke("backup_database_to_drive");
+}
+
+/**
+ * Sincroniza com o Google Drive (merge + upload), serializado: nunca roda duas
+ * vezes em paralelo; chamadas durante uma sync agendam mais uma rodada.
+ */
+export function syncNow(): Promise<void> {
+  if (syncInFlight) {
+    syncQueued = true;
+    return syncInFlight;
+  }
+  syncInFlight = (async () => {
+    notifySync(true);
+    try {
+      do {
+        syncQueued = false;
+        await runSyncOnce();
+      } while (syncQueued);
+    } finally {
+      syncInFlight = null;
+      notifySync(false);
+    }
+  })();
+  return syncInFlight;
+}
+
+export function hasPendingSync(): boolean {
+  return syncTimeout !== null || syncInFlight !== null;
+}
+
+/** Executa imediatamente a sync pendente (app indo para segundo plano / fechando). */
+export async function flushPendingSync(): Promise<void> {
+  if (syncTimeout) {
+    clearTimeout(syncTimeout);
+    syncTimeout = null;
+    await syncNow().catch((e) => console.log("Flush sync failed:", e));
+  } else if (syncInFlight) {
+    await syncInFlight.catch(() => {});
+  }
+}
+
 export function triggerDebouncedSync() {
   if (syncTimeout) {
     clearTimeout(syncTimeout);
   }
-  syncTimeout = setTimeout(async () => {
-    try {
-      notifySync(true);
-      await invoke("backup_database_to_drive");
-    } catch (e) {
-      console.log("Auto-sync skipped or failed:", e);
-    } finally {
-      notifySync(false);
-    }
+  syncTimeout = setTimeout(() => {
+    syncTimeout = null;
+    syncNow().catch((e) => console.log("Auto-sync skipped or failed:", e));
   }, 15000);
 }
 
@@ -64,7 +122,9 @@ export async function importCourse(
   parsed: ParsedCourse,
   config: SaveCourseConfig,
 ): Promise<number> {
-  return invoke<number>("import_course", { parsed, config });
+  const id = await invoke<number>("import_course", { parsed, config });
+  triggerDebouncedSync();
+  return id;
 }
 
 export async function updateCourse(
@@ -74,15 +134,18 @@ export async function updateCourse(
   accentColor: string,
   category: string,
 ): Promise<void> {
-  return invoke("update_course", { courseId, title, author, accentColor, category });
+  await invoke("update_course", { courseId, title, author, accentColor, category });
+  triggerDebouncedSync();
 }
 
 export async function resetCourseProgress(courseId: number): Promise<void> {
-  return invoke("reset_course_progress", { courseId });
+  await invoke("reset_course_progress", { courseId });
+  triggerDebouncedSync();
 }
 
 export async function deleteCourse(courseId: number): Promise<void> {
-  return invoke("delete_course", { courseId });
+  await invoke("delete_course", { courseId });
+  triggerDebouncedSync();
 }
 
 export async function toggleLessonCompleted(
@@ -91,6 +154,15 @@ export async function toggleLessonCompleted(
   const res = await invoke<boolean>("toggle_lesson_completed", { lessonId });
   triggerDebouncedSync();
   return res;
+}
+
+/** Define (idempotente) o estado de conclusão — usado na conclusão automática. */
+export async function setLessonCompleted(
+  lessonId: number,
+  completed: boolean,
+): Promise<void> {
+  await invoke("set_lesson_completed", { lessonId, completed });
+  triggerDebouncedSync();
 }
 
 export async function updateLessonDuration(
@@ -242,7 +314,8 @@ export async function getCourseTags(courseId: number): Promise<string[]> {
 }
 
 export async function setCourseTags(courseId: number, tags: string[]): Promise<void> {
-  return invoke("set_course_tags", { courseId, tags });
+  await invoke("set_course_tags", { courseId, tags });
+  triggerDebouncedSync();
 }
 
 export async function getAllTags(): Promise<string[]> {

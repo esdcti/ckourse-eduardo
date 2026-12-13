@@ -102,43 +102,91 @@ function KeepAliveRoutes() {
   );
 }
 
-import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useI18n } from "@/lib/i18n";
+import {
+  onSyncStateChange,
+  syncNow,
+  flushPendingSync,
+  hasPendingSync,
+} from "@/lib/store";
 
-import { onSyncStateChange } from "@/lib/store";
+/** Sobe a sync pendente com limite de tempo (para não travar o fechamento). */
+function flushWithTimeout(ms: number): Promise<void> {
+  return Promise.race([
+    flushPendingSync(),
+    new Promise<void>((resolve) => setTimeout(resolve, ms)),
+  ]);
+}
 
 function StartupSync() {
+  const t = useI18n();
   const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {
     return onSyncStateChange(setSyncing);
   }, []);
 
+  // Na abertura: baixa + mescla o remoto e envia o estado mesclado
   useEffect(() => {
-    async function check() {
-      try {
-        setSyncing(true);
-        const status = await invoke<{needs_sync: boolean, drive_modified_time: string | null}>("check_drive_sync_status");
-        if (status.needs_sync) {
-          // Download and merge
-          await invoke("restore_database_from_drive");
-          // Upload merged state back
-          await invoke("backup_database_to_drive");
-        }
-      } catch (e) {
-        console.log("Startup sync skipped or failed:", e);
-      } finally {
-        setSyncing(false);
+    syncNow().catch((e) => console.log("Startup sync skipped or failed:", e));
+  }, []);
+
+  // App indo para segundo plano (Android: home/troca de app, que pode matar o
+  // processo sem aviso) -> envia imediatamente o que estava aguardando o debounce.
+  // Ao voltar para o primeiro plano, puxa o que mudou em outro dispositivo.
+  useEffect(() => {
+    let lastHiddenAt = 0;
+    const onVisibility = () => {
+      if (document.hidden) {
+        lastHiddenAt = Date.now();
+        // Avisa as páginas (ex.: player) para salvarem a posição atual antes do flush
+        window.dispatchEvent(new Event("ckourse:before-background"));
+        setTimeout(() => {
+          flushPendingSync();
+        }, 300);
+      } else if (lastHiddenAt && Date.now() - lastHiddenAt > 60_000) {
+        syncNow().catch((e) => console.log("Resume sync skipped or failed:", e));
       }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  // Desktop: ao fechar a janela, envia a sync pendente antes de sair
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    try {
+      getCurrentWindow()
+        .onCloseRequested(async () => {
+          window.dispatchEvent(new Event("ckourse:before-background"));
+          // Dá tempo do save de posição chegar ao banco e agendar a sync
+          await new Promise((r) => setTimeout(r, 200));
+          if (hasPendingSync()) {
+            await flushWithTimeout(10_000);
+          }
+        })
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // Ambiente sem janela (ex.: mobile)
     }
-    check();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, []);
 
   if (!syncing) return null;
-  
+
   return (
-    <div className="fixed top-4 right-4 bg-zinc-800/80 text-white px-3 py-1.5 rounded-full text-xs font-medium z-[9999] flex items-center gap-2 backdrop-blur-md shadow-lg border border-zinc-700/50">
+    <div className="fixed top-4 right-4 bg-zinc-800/80 text-white px-3 py-1.5 rounded-full text-xs font-medium z-[9999] flex items-center gap-2 backdrop-blur-md shadow-lg border border-zinc-700/50 pointer-events-none">
       <span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse"></span>
-      Sincronizando nuvem...
+      {t.syncingCloud}
     </div>
   );
 }

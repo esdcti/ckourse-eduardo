@@ -63,6 +63,7 @@ pub fn run() {
             commands::get_course,
             commands::get_course_detail,
             commands::toggle_lesson_completed,
+            commands::set_lesson_completed,
             commands::set_last_watched,
             commands::save_lesson_position,
             commands::update_course,

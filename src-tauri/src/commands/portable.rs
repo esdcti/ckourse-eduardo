@@ -48,32 +48,51 @@ pub fn set_custom_data_dir(
 
 #[tauri::command]
 pub fn export_database(
-    portable_state: tauri::State<'_, PortableState>,
+    db_state: tauri::State<'_, crate::db::DbState>,
     destination: String,
 ) -> Result<String, String> {
-    let db_path = portable_state.data_dir.join("ckourse.db");
-    if !db_path.exists() {
-        return Err("Banco de dados não encontrado.".to_string());
-    }
-    std::fs::copy(&db_path, &destination).map_err(|e| format!("Erro ao exportar: {}", e))?;
+    // Usa a API de backup do SQLite: inclui o que ainda está no arquivo -wal
+    // (uma cópia direta do .db perdia o progresso mais recente).
+    let conn = db_state.conn.lock().map_err(|e| e.to_string())?;
+    conn.backup(
+        rusqlite::DatabaseName::Main,
+        &destination,
+        None::<fn(rusqlite::backup::Progress)>,
+    )
+    .map_err(|e| format!("Erro ao exportar: {}", e))?;
     Ok(format!("Banco exportado para: {}", destination))
 }
 
 #[tauri::command]
 pub fn import_database(
     portable_state: tauri::State<'_, PortableState>,
+    db_state: tauri::State<'_, crate::db::DbState>,
     source: String,
 ) -> Result<String, String> {
     let source_path = std::path::Path::new(&source);
     if !source_path.exists() {
         return Err("Arquivo de origem não encontrado.".to_string());
     }
-    let db_path = portable_state.data_dir.join("ckourse.db");
-    // Create backup of current DB
+
+    let mut conn = db_state.conn.lock().map_err(|e| e.to_string())?;
+
+    // Backup consistente do banco atual antes de substituir
     let backup_path = portable_state.data_dir.join("ckourse_backup.db");
-    if db_path.exists() {
-        std::fs::copy(&db_path, &backup_path).map_err(|e| format!("Erro ao criar backup: {}", e))?;
-    }
-    std::fs::copy(source_path, &db_path).map_err(|e| format!("Erro ao importar: {}", e))?;
+    conn.backup(
+        rusqlite::DatabaseName::Main,
+        &backup_path,
+        None::<fn(rusqlite::backup::Progress)>,
+    )
+    .map_err(|e| format!("Erro ao criar backup: {}", e))?;
+
+    // Restaura pela conexão aberta (copiar o arquivo por cima de um banco em
+    // modo WAL aberto podia corromper os dados ao reiniciar).
+    conn.restore(
+        rusqlite::DatabaseName::Main,
+        source_path,
+        None::<fn(rusqlite::backup::Progress)>,
+    )
+    .map_err(|e| format!("Erro ao importar: {}", e))?;
+
     Ok("Banco importado com sucesso. Reinicie o app.".to_string())
 }

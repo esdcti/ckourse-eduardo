@@ -304,6 +304,7 @@ export interface Translations {
 
   // Toasts
   couldntUpdateLesson: string;
+  syncingCloud: string;
   couldntUpdateFavorite: string;
   couldntSaveNote: string;
   couldntUpdateNote: string;
@@ -617,6 +618,7 @@ const en: Translations = {
   languageDesc: "Choose your preferred language",
 
   couldntUpdateLesson: "Couldn't update lesson",
+  syncingCloud: "Syncing with cloud...",
   couldntUpdateFavorite: "Couldn't update favorite",
   couldntSaveNote: "Couldn't save note",
   couldntUpdateNote: "Couldn't update note",
@@ -927,6 +929,7 @@ const ptBR: Translations = {
   languageDesc: "Escolha seu idioma preferido",
 
   couldntUpdateLesson: "Não foi possível atualizar a aula",
+  syncingCloud: "Sincronizando nuvem...",
   couldntUpdateFavorite: "Não foi possível atualizar o favorito",
   couldntSaveNote: "Não foi possível salvar a nota",
   couldntUpdateNote: "Não foi possível atualizar a nota",

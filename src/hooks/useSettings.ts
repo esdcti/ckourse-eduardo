@@ -17,7 +17,11 @@ function parse(raw: Record<string, string>): AppSettings {
     autoplay_next: raw.autoplay_next !== "false",
     resume_position: raw.resume_position !== "false",
     default_speed: Number(raw.default_speed) || 1,
-    default_volume: Number(raw.default_volume) || 100,
+    // 0 é um valor válido (não pode cair no fallback de 100)
+    default_volume:
+      raw.default_volume != null && raw.default_volume !== "" && !Number.isNaN(Number(raw.default_volume))
+        ? Number(raw.default_volume)
+        : 100,
     skip_forward_secs: Number(raw.skip_forward_secs) || 10,
     skip_backward_secs: Number(raw.skip_backward_secs) || 10,
     locale: raw.locale || "pt-BR",

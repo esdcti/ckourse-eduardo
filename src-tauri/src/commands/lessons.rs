@@ -49,7 +49,8 @@ pub fn get_lesson_subtitles(
     db::get_lesson_subtitles(&conn, lesson_id).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// async: extração de legenda embutida roda ffmpeg e não pode travar a thread principal
+#[tauri::command(async)]
 pub fn get_subtitle_vtt(path: String) -> Result<String, String> {
     subtitle::read_as_vtt(&path).map_err(|e| e.to_string())
 }
@@ -69,4 +70,14 @@ pub fn toggle_favorite(
 ) -> Result<bool, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     db::toggle_favorite(&conn, lesson_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_lesson_completed(
+    state: tauri::State<'_, DbState>,
+    lesson_id: i64,
+    completed: bool,
+) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    db::set_lesson_completed(&conn, lesson_id, completed).map_err(|e| e.to_string())
 }

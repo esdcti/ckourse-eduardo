@@ -16,7 +16,7 @@ import { EmptyLibrary } from "@/components/dashboard/EmptyLibrary";
 import { SquircleSearch } from "@/components/ui/SquircleSearch";
 import { SquircleButton } from "@/components/ui/SquircleButton";
 import type { Course, DashboardStats, CourseCategory, CourseStatus } from "@/types";
-import { getCourses, getDashboardStats } from "@/lib/store";
+import { getCourses, getDashboardStats, DATA_SYNCED_EVENT } from "@/lib/store";
 import { EASE, EASE_OUT } from "@/lib/constants";
 import { useI18n } from "@/lib/i18n";
 
@@ -122,6 +122,13 @@ export function Dashboard({ className }: DashboardProps) {
 
   // Refresh data when page becomes visible again (keep-alive)
   usePageVisible("/", () => loadCourses(true));
+
+  // Atualiza a biblioteca quando a sincronização trouxe dados de outro dispositivo
+  useEffect(() => {
+    const onSynced = () => loadCourses(false);
+    window.addEventListener(DATA_SYNCED_EVENT, onSynced);
+    return () => window.removeEventListener(DATA_SYNCED_EVENT, onSynced);
+  }, [loadCourses]);
 
   useEffect(() => {
     if (filterRef.current) {

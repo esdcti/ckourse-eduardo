@@ -53,6 +53,23 @@ interface VideoPlayerProps {
   onSpeedChange?: (speed: number) => void;
 }
 
+interface AndroidFullscreenBridge {
+  setFullscreen: (fullscreen: boolean) => void;
+}
+
+/** Ponte nativa injetada pelo MainActivity.kt no APK (ausente no desktop). */
+function getAndroidBridge(): AndroidFullscreenBridge | undefined {
+  return (window as unknown as { CkourseAndroid?: AndroidFullscreenBridge }).CkourseAndroid;
+}
+
+function setAndroidNativeFullscreen(full: boolean) {
+  try {
+    getAndroidBridge()?.setFullscreen(full);
+  } catch {
+    // ponte indisponível
+  }
+}
+
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const AUTO_SKIP_SECONDS = 5;
 
@@ -215,7 +232,31 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const preferredSubLangRef = useRef<string | null>(null);
   const playbackSpeedRef = useRef(playbackSpeed);
 
+  // Volume escolhido pelo usuário é mantido entre aulas
+  const volumeRef = useRef(volume);
+  useEffect(() => {
+    volumeRef.current = volume;
+  }, [volume]);
+
+  // Volume padrão chega depois (settings assíncronas): aplica quando mudar
+  useEffect(() => {
+    const v = Math.min(1, Math.max(0, defaultVolume / 100));
+    setVolume(v);
+    volumeRef.current = v;
+    if (videoRef.current) videoRef.current.volume = v;
+  }, [defaultVolume]);
+
+  // Velocidade do curso é carregada de forma assíncrona: aplica quando chegar
+  useEffect(() => {
+    setPlaybackSpeed(defaultSpeed);
+    playbackSpeedRef.current = defaultSpeed;
+    if (videoRef.current) videoRef.current.playbackRate = defaultSpeed;
+  }, [defaultSpeed]);
+
   const [videoSrc, setVideoSrc] = useState<string | undefined>();
+  // Aula à qual o videoSrc atual pertence: evita aplicar a posição inicial da nova
+  // aula enquanto o <video> ainda carrega o arquivo da aula anterior.
+  const [videoSrcLessonId, setVideoSrcLessonId] = useState<number | null>(null);
   const [preparing, setPreparing] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
 
@@ -242,15 +283,21 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     }
 
     const path = lesson.videoPath;
+    const lessonId = lesson.id;
 
     if (!path.startsWith("gdrive://")) {
       (async () => {
         if (cancelled) return;
         const platform = await getRuntimePlatform();
         const protocol = platform === "android" || platform === "ios" ? "asset" : "stream";
-        if (!cancelled) setVideoSrc(convertFileSrc(path, protocol));
+        if (!cancelled) {
+          setVideoSrc(convertFileSrc(path, protocol));
+          setVideoSrcLessonId(lessonId);
+        }
       })();
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
 
     const fileId = path.replace("gdrive://", "");
@@ -265,6 +312,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         if (cancelled) return;
         
         setVideoSrc(`http://127.0.0.1:${port}/stream?id=${fileId}`);
+        setVideoSrcLessonId(lessonId);
 
       } catch (e) {
         if (cancelled) return;
@@ -281,7 +329,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     return () => {
       cancelled = true;
     };
-  }, [lesson?.videoPath]);
+  }, [lesson?.videoPath, lesson?.id]);
 
   // Reset state when lesson changes
   useEffect(() => {
@@ -348,6 +396,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     if (!videoRef.current || !lesson?.id) return;
     if (initialTime === null) return; // settings not ready yet
     if (initialSeekAppliedRef.current === lesson.id) return;
+    if (videoSrcLessonId !== lesson.id) return; // src ainda é da aula anterior
     const video = videoRef.current;
 
     const applyInitial = () => {
@@ -357,9 +406,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         video.currentTime = initialTime;
       }
       video.playbackRate = playbackSpeedRef.current;
-      video.volume = defaultVolume / 100;
+      video.volume = volumeRef.current;
       if (autoPlay) {
-        video.play();
+        video.play().catch(() => {});
       }
     };
 
@@ -370,7 +419,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       video.addEventListener("loadedmetadata", applyInitial);
       return () => video.removeEventListener("loadedmetadata", applyInitial);
     }
-  }, [lesson?.id, initialTime, autoPlay, defaultVolume]);
+    // videoSrc: no primeiro render o <video> ainda não existe (src é resolvido de
+    // forma assíncrona); sem isso a posição salva/velocidade nunca eram aplicadas.
+  }, [lesson?.id, initialTime, autoPlay, videoSrc, videoSrcLessonId]);
 
   // Parse subtitle files into cue arrays
   useEffect(() => {
@@ -431,6 +482,16 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     }
   }, []);
 
+  const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => keyHandlerRef.current(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
+  // Sem array de deps de propósito: atualiza o handler a cada render para que os
+  // atalhos usem sempre callbacks/estado atuais (antes "n" ficava preso na aula
+  // antiga e "c" ignorava legendas carregadas depois).
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (!videoRef.current) return;
@@ -444,7 +505,11 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         case "Escape":
           if (document.fullscreenElement) {
             e.preventDefault();
-            document.exitFullscreen();
+            document.exitFullscreen().catch(() => {});
+          } else if (getAndroidBridge() && isFullscreen) {
+            e.preventDefault();
+            setIsFullscreen(false);
+            setAndroidNativeFullscreen(false);
           }
           break;
         case " ":
@@ -521,15 +586,18 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           e.preventDefault();
           onPrevious?.();
           break;
+        // Shift+, e Shift+. chegam como "<" e ">" em e.key
+        case "<":
         case ",":
-          if (e.shiftKey) {
+          if (e.shiftKey || e.key === "<") {
             e.preventDefault();
             const idx = SPEED_OPTIONS.indexOf(playbackSpeed);
             if (idx > 0) changeSpeed(SPEED_OPTIONS[idx - 1]);
           }
           break;
+        case ">":
         case ".":
-          if (e.shiftKey) {
+          if (e.shiftKey || e.key === ">") {
             e.preventDefault();
             const idx = SPEED_OPTIONS.indexOf(playbackSpeed);
             if (idx < SPEED_OPTIONS.length - 1)
@@ -539,9 +607,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       }
     }
 
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [playbackSpeed, hasEnded, skipSeconds, resetHideTimer]);
+    keyHandlerRef.current = handleKeyDown;
+  });
 
   const togglePlay = useCallback(() => {
     if (!videoRef.current) return;
@@ -603,35 +670,64 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     [subtitles],
   );
 
-  // Fullscreen via DOM Fullscreen API (enabled by macos-private-api on macOS)
+  // Fullscreen via DOM Fullscreen API (enabled by macos-private-api on macOS).
+  // No Android o WebView do Tauri não oferece tela cheia real (nem rotação nem
+  // ocultar as barras do sistema). Lá usamos tela cheia via CSS + ponte nativa
+  // (MainActivity.kt -> window.CkourseAndroid), que trava em paisagem e entra em
+  // modo imersivo (esconde status bar e barra de navegação).
+  const isAndroidApp = !!getAndroidBridge();
+
   const toggleFullscreen = useCallback(() => {
+    if (getAndroidBridge()) {
+      setIsFullscreen((prev) => {
+        setAndroidNativeFullscreen(!prev);
+        return !prev;
+      });
+      return;
+    }
     if (document.fullscreenElement) {
-      document.exitFullscreen();
+      document.exitFullscreen().catch(() => {});
     } else {
-      containerRef.current?.requestFullscreen();
+      containerRef.current?.requestFullscreen().catch(() => {});
     }
   }, []);
 
-  // Sync isFullscreen state with DOM fullscreen changes
+  // Botão "voltar" do Android chama isto (via MainActivity) para sair da tela cheia
   useEffect(() => {
+    if (!isAndroidApp) return;
+    const w = window as unknown as { __ckourseExitFullscreen?: () => void };
+    w.__ckourseExitFullscreen = () => setIsFullscreen(false);
+    return () => {
+      delete w.__ckourseExitFullscreen;
+      // Não deixa a tela presa em paisagem/imersiva ao sair da página do curso
+      setAndroidNativeFullscreen(false);
+    };
+  }, [isAndroidApp]);
+
+  // Sync isFullscreen state with DOM fullscreen changes (desktop / navegador)
+  useEffect(() => {
+    if (isAndroidApp) return;
     const handleChange = () => {
       const isFull = !!document.fullscreenElement;
       setIsFullscreen(isFull);
 
-      // Lock orientation to landscape on mobile when entering fullscreen
+      // Lock orientation to landscape on mobile browsers when entering fullscreen
       try {
-        if (isFull && window.screen?.orientation?.lock) {
-          window.screen.orientation.lock("landscape").catch(() => {});
-        } else if (!isFull && window.screen?.orientation?.unlock) {
-          window.screen.orientation.unlock();
+        const orientation = window.screen?.orientation as
+          | (ScreenOrientation & { lock?: (o: string) => Promise<void> })
+          | undefined;
+        if (isFull && orientation?.lock) {
+          orientation.lock("landscape").catch(() => {});
+        } else if (!isFull && orientation?.unlock) {
+          orientation.unlock();
         }
-      } catch (e) {
+      } catch {
         // Ignore errors if API is unsupported
       }
     };
     document.addEventListener("fullscreenchange", handleChange);
     return () => document.removeEventListener("fullscreenchange", handleChange);
-  }, []);
+  }, [isAndroidApp]);
 
   const togglePiP = useCallback(async () => {
     if (!videoRef.current) return;
@@ -653,7 +749,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       videoRef.current.currentTime + skipSeconds,
     );
     resetHideTimer();
-  }, [resetHideTimer]);
+  }, [resetHideTimer, skipSeconds]);
 
   const skipBackward = useCallback(() => {
     if (!videoRef.current) return;
@@ -662,7 +758,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       videoRef.current.currentTime - skipSeconds,
     );
     resetHideTimer();
-  }, [resetHideTimer]);
+  }, [resetHideTimer, skipSeconds]);
 
   const handleReplay = useCallback(() => {
     if (!videoRef.current) return;
@@ -835,7 +931,11 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       ref={containerRef}
       className={cn(
         "group/player relative bg-black",
-        isFullscreen ? "h-screen w-screen" : "overflow-hidden rounded-xl border border-border"
+        isFullscreen
+          ? isAndroidApp
+            ? "fixed inset-0 z-[9999] h-[100dvh] w-screen"
+            : "h-screen w-screen"
+          : "overflow-hidden rounded-xl border border-border"
       )}
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}

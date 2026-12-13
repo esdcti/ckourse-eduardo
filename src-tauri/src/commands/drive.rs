@@ -587,96 +587,15 @@ pub async fn restore_database_from_drive(
         _conn.execute("ATTACH DATABASE ?1 AS remote", rusqlite::params![temp_db_path.to_str().unwrap()])
             .map_err(|e| format!("Erro ao anexar banco remoto: {}", e))?;
 
-        // SMART MERGE LOGIC
-        // 1. Merge Courses (update local if remote is newer)
-        _conn.execute_batch("
-            UPDATE courses AS local_c SET
-                title = remote_c.title,
-                author = remote_c.author,
-                accent_color = remote_c.accent_color,
-                category = remote_c.category,
-                description = remote_c.description,
-                thumbnail_path = remote_c.thumbnail_path,
-                folder_path = remote_c.folder_path,
-                last_watched = remote_c.last_watched,
-                updated_at = remote_c.updated_at
-            FROM remote.courses AS remote_c
-            WHERE local_c.id = remote_c.id AND remote_c.updated_at > local_c.updated_at;
-        ").map_err(|e| format!("Erro ao mesclar courses: {}", e))?;
+        // SMART MERGE LOGIC (tudo em uma transação: ou mescla tudo, ou nada)
+        let merge_result = run_smart_merge(&_conn);
 
-        // 2. Insert Missing Courses
-        _conn.execute_batch("
-            INSERT OR IGNORE INTO courses (id, title, author, accent_color, category, description, thumbnail_path, folder_path, last_watched, created_at, updated_at)
-            SELECT id, title, author, accent_color, category, description, thumbnail_path, folder_path, last_watched, created_at, updated_at
-            FROM remote.courses;
-        ").map_err(|e| format!("Erro ao inserir novos courses: {}", e))?;
-
-        // 3. Merge Sections (Insert Missing)
-        _conn.execute_batch("
-            INSERT OR IGNORE INTO sections (id, course_id, title, sort_order)
-            SELECT id, course_id, title, sort_order FROM remote.sections;
-        ").map_err(|e| format!("Erro ao inserir novas sections: {}", e))?;
-
-        // 4. Merge Lessons (Update if remote is newer)
-        // Check if remote has updated_at column first (in case it's an old backup without it)
-        let has_updated_at: bool = _conn.query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info('lessons', 'remote') WHERE name = 'updated_at'",
-            [],
-            |row| row.get(0),
-        ).unwrap_or(false);
-
-        if has_updated_at {
-            _conn.execute_batch("
-                UPDATE lessons AS local_l SET
-                    completed = remote_l.completed,
-                    is_last_watched = remote_l.is_last_watched,
-                    duration = remote_l.duration,
-                    last_position = remote_l.last_position,
-                    updated_at = remote_l.updated_at
-                FROM remote.lessons AS remote_l
-                WHERE local_l.id = remote_l.id AND remote_l.updated_at > local_l.updated_at;
-            ").map_err(|e| format!("Erro ao mesclar lessons: {}", e))?;
+        if let Err(e) = merge_result {
+            let _ = _conn.execute_batch("ROLLBACK;");
+            let _ = _conn.execute_batch("DETACH DATABASE remote;");
+            let _ = std::fs::remove_file(&temp_db_path);
+            return Err(e);
         }
-
-        // 5. Insert Missing Lessons
-        if has_updated_at {
-            _conn.execute_batch("
-                INSERT OR IGNORE INTO lessons (id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position, updated_at)
-                SELECT id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position, updated_at
-                FROM remote.lessons;
-            ").map_err(|e| format!("Erro ao inserir novas lessons (com updated_at): {}", e))?;
-        } else {
-            _conn.execute_batch("
-                INSERT OR IGNORE INTO lessons (id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position)
-                SELECT id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position
-                FROM remote.lessons;
-            ").map_err(|e| format!("Erro ao inserir novas lessons (sem updated_at): {}", e))?;
-        }
-
-        // 6. Merge Notes (Update if remote is newer)
-        _conn.execute_batch("
-            UPDATE notes AS local_n SET
-                content = remote_n.content,
-                updated_at = remote_n.updated_at
-            FROM remote.notes AS remote_n
-            WHERE local_n.id = remote_n.id AND remote_n.updated_at > local_n.updated_at;
-        ").map_err(|e| format!("Erro ao mesclar notes: {}", e))?;
-
-        // 7. Insert Missing Notes
-        _conn.execute_batch("
-            INSERT OR IGNORE INTO notes (id, course_id, lesson_id, lesson_title, content, created_at, updated_at)
-            SELECT id, course_id, lesson_id, lesson_title, content, created_at, updated_at FROM remote.notes;
-        ").map_err(|e| format!("Erro ao inserir novas notes: {}", e))?;
-
-        // 8. Additive Sync: Bookmarks, Favorites, Activity Log, Subtitles, Resources, Tags
-        _conn.execute_batch("
-            INSERT OR IGNORE INTO bookmarks (id, course_id, created_at) SELECT id, course_id, created_at FROM remote.bookmarks;
-            INSERT OR IGNORE INTO favorites (id, lesson_id, created_at) SELECT id, lesson_id, created_at FROM remote.favorites;
-            INSERT OR IGNORE INTO activity_log (date) SELECT date FROM remote.activity_log;
-            INSERT OR IGNORE INTO subtitles (id, lesson_id, path, language, is_positional_match) SELECT id, lesson_id, path, language, is_positional_match FROM remote.subtitles;
-            INSERT OR IGNORE INTO resources (id, course_id, lesson_id, title, path, resource_type) SELECT id, course_id, lesson_id, title, path, resource_type FROM remote.resources;
-            INSERT OR IGNORE INTO course_tags (id, course_id, tag) SELECT id, course_id, tag FROM remote.course_tags;
-        ").map_err(|e| format!("Erro ao inserir entidades aditivas: {}", e))?;
 
         // Finally, detach the remote database
         let _ = _conn.execute_batch("DETACH DATABASE remote;");
@@ -685,6 +604,210 @@ pub async fn restore_database_from_drive(
     let _ = std::fs::remove_file(temp_db_path);
 
     Ok("Backup restaurado com sucesso! Atualize o app para ver os dados.".to_string())
+}
+
+/// Mescla o banco remoto (anexado como `remote`) no banco local.
+/// Executa em uma única transação; em caso de erro quem chama faz ROLLBACK.
+fn run_smart_merge(conn: &rusqlite::Connection) -> Result<(), String> {
+    let remote_has_table = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM remote.sqlite_master WHERE type = 'table' AND name = ?1",
+            rusqlite::params![name],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
+    };
+    let remote_has_column = |table: &str, column: &str| -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info(?1, 'remote') WHERE name = ?2",
+            rusqlite::params![table, column],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
+    };
+
+    // Banco remoto precisa ter ao menos as tabelas principais
+    for t in ["courses", "sections", "lessons"] {
+        if !remote_has_table(t) {
+            return Err(format!("Backup remoto inválido: tabela '{}' ausente", t));
+        }
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("Erro ao iniciar transação de merge: {}", e))?;
+
+    // 1. Courses: atualiza metadados se o remoto for mais novo.
+    //    NÃO copia folder_path/thumbnail_path: são caminhos específicos de cada
+    //    dispositivo (D:\... no Windows x /storage/... no Android).
+    conn.execute_batch("
+        UPDATE courses AS local_c SET
+            title = remote_c.title,
+            author = remote_c.author,
+            accent_color = remote_c.accent_color,
+            category = remote_c.category,
+            description = remote_c.description,
+            last_watched = remote_c.last_watched,
+            updated_at = remote_c.updated_at
+        FROM remote.courses AS remote_c
+        WHERE local_c.id = remote_c.id AND remote_c.updated_at > local_c.updated_at;
+    ").map_err(|e| format!("Erro ao mesclar courses: {}", e))?;
+
+    // 2. Insert Missing Courses
+    conn.execute_batch("
+        INSERT OR IGNORE INTO courses (id, title, author, accent_color, category, description, thumbnail_path, folder_path, last_watched, created_at, updated_at)
+        SELECT id, title, author, accent_color, category, description, thumbnail_path, folder_path, last_watched, created_at, updated_at
+        FROM remote.courses;
+    ").map_err(|e| format!("Erro ao inserir novos courses: {}", e))?;
+
+    // 3. Merge Sections (Insert Missing)
+    conn.execute_batch("
+        INSERT OR IGNORE INTO sections (id, course_id, title, sort_order)
+        SELECT id, course_id, title, sort_order FROM remote.sections;
+    ").map_err(|e| format!("Erro ao inserir novas sections: {}", e))?;
+
+    // 4. Lessons: progresso do remoto vence se for mais novo.
+    //    Exige o mesmo título para não aplicar progresso em uma aula diferente
+    //    caso os IDs tenham colidido (cursos importados separadamente).
+    let has_updated_at = remote_has_column("lessons", "updated_at");
+
+    if has_updated_at {
+        conn.execute_batch("
+            UPDATE lessons AS local_l SET
+                completed = remote_l.completed,
+                is_last_watched = remote_l.is_last_watched,
+                duration = CASE WHEN remote_l.duration > 0 THEN remote_l.duration ELSE local_l.duration END,
+                last_position = remote_l.last_position,
+                updated_at = remote_l.updated_at
+            FROM remote.lessons AS remote_l
+            WHERE local_l.id = remote_l.id
+              AND local_l.title = remote_l.title
+              AND remote_l.updated_at > local_l.updated_at;
+        ").map_err(|e| format!("Erro ao mesclar lessons: {}", e))?;
+    }
+
+    // 5. Insert Missing Lessons
+    if has_updated_at {
+        conn.execute_batch("
+            INSERT OR IGNORE INTO lessons (id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position, updated_at)
+            SELECT id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position, updated_at
+            FROM remote.lessons;
+        ").map_err(|e| format!("Erro ao inserir novas lessons (com updated_at): {}", e))?;
+    } else {
+        conn.execute_batch("
+            INSERT OR IGNORE INTO lessons (id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position)
+            SELECT id, section_id, title, video_path, sort_order, completed, is_last_watched, duration, last_position
+            FROM remote.lessons;
+        ").map_err(|e| format!("Erro ao inserir novas lessons (sem updated_at): {}", e))?;
+    }
+
+    // Normaliza "última aula assistida": no máximo uma por curso (a mais recente).
+    conn.execute_batch("
+        UPDATE lessons SET is_last_watched = 0
+        WHERE is_last_watched = 1 AND EXISTS (
+            SELECT 1 FROM lessons AS other
+            JOIN sections AS s_other ON s_other.id = other.section_id
+            JOIN sections AS s_this ON s_this.id = lessons.section_id
+            WHERE other.is_last_watched = 1
+              AND other.id != lessons.id
+              AND s_other.course_id = s_this.course_id
+              AND (other.updated_at > lessons.updated_at
+                   OR (other.updated_at = lessons.updated_at AND other.id > lessons.id))
+        );
+    ").map_err(|e| format!("Erro ao normalizar última aula assistida: {}", e))?;
+
+    if remote_has_table("notes") {
+        // 6. Notes: atualiza conteúdo somente se for de fato a mesma anotação
+        //    (mesmo curso, aula e data de criação), evitando sobrescrever uma
+        //    anotação diferente que recebeu o mesmo ID em outro dispositivo.
+        conn.execute_batch("
+            UPDATE notes AS local_n SET
+                content = remote_n.content,
+                updated_at = remote_n.updated_at
+            FROM remote.notes AS remote_n
+            WHERE local_n.id = remote_n.id
+              AND local_n.course_id = remote_n.course_id
+              AND local_n.lesson_id = remote_n.lesson_id
+              AND local_n.created_at = remote_n.created_at
+              AND remote_n.updated_at > local_n.updated_at;
+        ").map_err(|e| format!("Erro ao mesclar notes: {}", e))?;
+
+        // 7a. Notas remotas cujo ID está livre localmente: insere mantendo o ID.
+        conn.execute_batch("
+            INSERT INTO notes (id, course_id, lesson_id, lesson_title, content, created_at, updated_at)
+            SELECT r.id, r.course_id, r.lesson_id, r.lesson_title, r.content, r.created_at, r.updated_at
+            FROM remote.notes AS r
+            WHERE NOT EXISTS (SELECT 1 FROM notes AS l WHERE l.id = r.id)
+              AND r.course_id IN (SELECT id FROM courses)
+              AND NOT EXISTS (
+                  SELECT 1 FROM notes AS l
+                  WHERE l.course_id = r.course_id AND l.lesson_id = r.lesson_id
+                    AND l.created_at = r.created_at
+              );
+        ").map_err(|e| format!("Erro ao inserir novas notes: {}", e))?;
+
+        // 7b. Colisão de ID (nota diferente criada offline em cada dispositivo):
+        //     insere a remota com um novo ID em vez de descartá-la.
+        conn.execute_batch("
+            INSERT INTO notes (course_id, lesson_id, lesson_title, content, created_at, updated_at)
+            SELECT r.course_id, r.lesson_id, r.lesson_title, r.content, r.created_at, r.updated_at
+            FROM remote.notes AS r
+            WHERE r.course_id IN (SELECT id FROM courses)
+              AND NOT EXISTS (
+                  SELECT 1 FROM notes AS l
+                  WHERE l.course_id = r.course_id AND l.lesson_id = r.lesson_id
+                    AND l.created_at = r.created_at
+              );
+        ").map_err(|e| format!("Erro ao inserir notes com conflito de ID: {}", e))?;
+    }
+
+    // 8. Additive Sync (cada tabela só se existir no backup remoto)
+    if remote_has_table("bookmarks") {
+        conn.execute_batch("
+            INSERT OR IGNORE INTO bookmarks (course_id, created_at)
+            SELECT course_id, created_at FROM remote.bookmarks
+            WHERE course_id IN (SELECT id FROM courses);
+        ").map_err(|e| format!("Erro ao mesclar bookmarks: {}", e))?;
+    }
+    if remote_has_table("favorites") {
+        conn.execute_batch("
+            INSERT OR IGNORE INTO favorites (lesson_id, created_at)
+            SELECT lesson_id, created_at FROM remote.favorites
+            WHERE lesson_id IN (SELECT id FROM lessons);
+        ").map_err(|e| format!("Erro ao mesclar favorites: {}", e))?;
+    }
+    if remote_has_table("activity_log") {
+        conn.execute_batch("
+            INSERT OR IGNORE INTO activity_log (date) SELECT date FROM remote.activity_log;
+        ").map_err(|e| format!("Erro ao mesclar activity_log: {}", e))?;
+    }
+    if remote_has_table("subtitles") {
+        conn.execute_batch("
+            INSERT OR IGNORE INTO subtitles (id, lesson_id, path, language, is_positional_match)
+            SELECT id, lesson_id, path, language, is_positional_match FROM remote.subtitles;
+        ").map_err(|e| format!("Erro ao mesclar subtitles: {}", e))?;
+    }
+    if remote_has_table("resources") {
+        conn.execute_batch("
+            INSERT OR IGNORE INTO resources (id, course_id, lesson_id, title, path, resource_type)
+            SELECT id, course_id, lesson_id, title, path, resource_type FROM remote.resources;
+        ").map_err(|e| format!("Erro ao mesclar resources: {}", e))?;
+    }
+    if remote_has_table("course_tags") {
+        conn.execute_batch("
+            INSERT OR IGNORE INTO course_tags (id, course_id, tag)
+            SELECT id, course_id, tag FROM remote.course_tags;
+        ").map_err(|e| format!("Erro ao mesclar course_tags: {}", e))?;
+    }
+    if remote_has_table("custom_categories") {
+        conn.execute_batch("
+            INSERT OR IGNORE INTO custom_categories (name) SELECT name FROM remote.custom_categories;
+        ").map_err(|e| format!("Erro ao mesclar custom_categories: {}", e))?;
+    }
+
+    conn.execute_batch("COMMIT;")
+        .map_err(|e| format!("Erro ao confirmar merge: {}", e))?;
+
+    Ok(())
 }
 
 /// Returns the runtime platform so the frontend can adapt behavior
