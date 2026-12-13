@@ -770,8 +770,13 @@ export function Settings({ className }: SettingsProps) {
                   onClick={async () => {
                     try {
                       const url = await invoke("get_google_drive_auth_url");
+                      // Sobe o servidor de retorno (127.0.0.1:3456) ANTES de abrir o
+                      // navegador: no Android o app vai para segundo plano ao abrir o
+                      // navegador e o JS pode ser pausado, então o servidor nunca subia.
+                      const serverPromise = invoke("start_google_drive_oauth_server");
+                      await new Promise((r) => setTimeout(r, 400));
                       await openUrl(url as string);
-                      const res = await invoke("start_google_drive_oauth_server");
+                      const res = await serverPromise;
                       toast.success(res as string);
                       // Reload settings to get the new tokens
                       await reload();

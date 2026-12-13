@@ -39,10 +39,36 @@ pub async fn get_google_drive_auth_url(state: tauri::State<'_, DbState>) -> Resu
     Ok(auth_url)
 }
 
+/// Geração da tentativa de login atual. Uma nova tentativa encerra a anterior
+/// (que estaria segurando a porta 3456), evitando "Porta 3456 ocupada".
+static OAUTH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const OAUTH_SUCCESS_HTML: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><style>body{font-family:sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#09090b;color:#fafafa;text-align:center;}</style></head><body><div><h1 style='color:#3b82f6;'>✅ Conectado com sucesso!</h1><p>O Ckourse já está vinculado ao seu Google Drive.</p><p style='color:#71717a;'>Pode fechar esta janela e voltar para o aplicativo.</p><script>setTimeout(()=>window.close(), 2000);</script></div></body></html>";
+
+fn oauth_error_html(msg: &str) -> String {
+    format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='font-family:sans-serif;text-align:center;padding-top:30vh'><h1>Erro de Autenticação</h1><p>{}</p><p>Volte ao aplicativo e tente novamente.</p></body></html>",
+        msg
+    )
+}
+
+/// Extrai o valor de um parâmetro da query string da primeira linha HTTP.
+fn query_param<'a>(request_line: &'a str, name: &str) -> Option<&'a str> {
+    let path = request_line.split_whitespace().nth(1)?;
+    let query = path.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == name { Some(v) } else { None }
+    })
+}
+
 #[tauri::command]
 pub async fn start_google_drive_oauth_server(
     state: tauri::State<'_, DbState>,
 ) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
     let (client_id, client_secret) = {
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
         let settings = db::get_all_settings(&conn).map_err(|e| e.to_string())?;
@@ -52,63 +78,106 @@ pub async fn start_google_drive_oauth_server(
         (cid, sec)
     };
 
-    let listener = TcpListener::bind("127.0.0.1:3456").await.map_err(|e| format!("Porta 3456 ocupada. Tente novamente. {}", e))?;
-    
-    // Accept only the first connection
-    if let Ok((mut stream, _)) = listener.accept().await {
-        let mut buffer = [0; 2048];
-        if stream.read(&mut buffer).await.is_ok() {
-            let request = String::from_utf8_lossy(&buffer[..]);
-            if let Some(line) = request.lines().next() {
-                if line.starts_with("GET /") {
-                    if let Some(code_pos) = line.find("code=") {
-                        let code_start = code_pos + 5;
-                        let code_end = line[code_start..].find(|c: char| c == '&' || c == ' ').unwrap_or(line.len() - code_start);
-                        let code = &line[code_start..code_start + code_end];
+    // Encerra uma tentativa anterior que ainda esteja aguardando
+    let my_gen = OAUTH_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
 
-                    let client = Client::new();
-                    let params = [
-                        ("client_id", client_id.as_str()),
-                        ("client_secret", client_secret.as_str()),
-                        ("code", code),
-                        ("grant_type", "authorization_code"),
-                        ("redirect_uri", REDIRECT_URI),
-                    ];
-
-                    let res = client.post("https://oauth2.googleapis.com/token")
-                        .form(&params)
-                        .send()
-                        .await
-                        .map_err(|e| e.to_string())?;
-
-                    if res.status().is_success() {
-                        let token_res: TokenResponse = res.json().await.map_err(|e| e.to_string())?;
-
-                        {
-                            let conn = state.conn.lock().map_err(|e| e.to_string())?;
-                            db::set_setting(&conn, "gdrive_access_token", &token_res.access_token).map_err(|e| e.to_string())?;
-                            if let Some(refresh) = token_res.refresh_token {
-                                db::set_setting(&conn, "gdrive_refresh_token", &refresh).map_err(|e| e.to_string())?;
-                            }
-                        }
-
-                        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><head><style>body{font-family:sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;background:#09090b;color:#fafafa;text-align:center;}</style></head><body><div><h1 style='color:#3b82f6;'>✅ Conectado com sucesso!</h1><p>O Ckourse já está vinculado ao seu Google Drive.</p><p style='color:#71717a;'>Pode fechar esta janela e voltar para o aplicativo.</p><script>setTimeout(()=>window.close(), 2000);</script></div></body></html>";
-                        let _ = stream.write_all(response.as_bytes()).await;
-                        
-                        return Ok("Autenticado com sucesso".to_string());
-                    } else {
-                        let err_text = res.text().await.unwrap_or_default();
-                        let response = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h1>Erro de Autenticação</h1></body></html>";
-                        let _ = stream.write_all(response.as_bytes()).await;
-                        return Err(format!("Erro da API do Google: {}", err_text));
-                    }
-                    }
-                }
+    // A tentativa anterior verifica a geração a cada 500ms: tenta o bind por até 3s
+    let mut listener = None;
+    let mut last_err = String::new();
+    for _ in 0..12 {
+        match TcpListener::bind("127.0.0.1:3456").await {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
     }
+    let listener = listener
+        .ok_or_else(|| format!("Porta 3456 ocupada. Tente novamente. {}", last_err))?;
 
-    Err("Nenhum código de autorização recebido".to_string())
+    // Aceita várias conexões: navegadores (principalmente Chrome no Android) abrem
+    // pré-conexões vazias e pedem /favicon.ico antes/depois do redirecionamento real.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        if OAUTH_GENERATION.load(Ordering::SeqCst) != my_gen {
+            return Err("Tentativa de login substituída por uma nova.".to_string());
+        }
+        if Instant::now() >= deadline {
+            return Err("Tempo esgotado aguardando a autorização do Google.".to_string());
+        }
+
+        let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+        let mut stream = match accepted {
+            Ok(Ok((stream, _))) => stream,
+            Ok(Err(_)) | Err(_) => continue, // erro no accept ou tick de verificação
+        };
+
+        let mut buffer = [0u8; 4096];
+        let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => continue, // pré-conexão vazia
+        };
+        let request = String::from_utf8_lossy(&buffer[..n]).to_string();
+        let line = request.lines().next().unwrap_or("").to_string();
+
+        if !line.starts_with("GET /") {
+            continue;
+        }
+
+        if let Some(err) = query_param(&line, "error") {
+            let _ = stream.write_all(oauth_error_html("Acesso não autorizado.").as_bytes()).await;
+            return Err(format!("Autorização negada pelo Google: {}", err));
+        }
+
+        let code = match query_param(&line, "code") {
+            Some(c) if !c.is_empty() => urlencoding::decode(c).map(|c| c.into_owned()).unwrap_or_else(|_| c.to_string()),
+            _ => {
+                // favicon.ico ou outra requisição sem código: responde e continua aguardando
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                continue;
+            }
+        };
+
+        let client = Client::new();
+        let params = [
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("code", code.as_str()),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", REDIRECT_URI),
+        ];
+
+        let res = match client.post("https://oauth2.googleapis.com/token").form(&params).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = stream.write_all(oauth_error_html("Falha de rede ao validar o login.").as_bytes()).await;
+                return Err(format!("Erro de rede ao obter token: {}", e));
+            }
+        };
+
+        if res.status().is_success() {
+            let token_res: TokenResponse = res.json().await.map_err(|e| e.to_string())?;
+
+            {
+                let conn = state.conn.lock().map_err(|e| e.to_string())?;
+                db::set_setting(&conn, "gdrive_access_token", &token_res.access_token).map_err(|e| e.to_string())?;
+                if let Some(refresh) = token_res.refresh_token {
+                    db::set_setting(&conn, "gdrive_refresh_token", &refresh).map_err(|e| e.to_string())?;
+                }
+            }
+
+            let _ = stream.write_all(OAUTH_SUCCESS_HTML.as_bytes()).await;
+            return Ok("Autenticado com sucesso".to_string());
+        } else {
+            let err_text = res.text().await.unwrap_or_default();
+            let _ = stream.write_all(oauth_error_html("O Google recusou o código de autorização.").as_bytes()).await;
+            return Err(format!("Erro da API do Google: {}", err_text));
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
